@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS = {
     billingDay: 1,
   },
   pollIntervalMs: 2500, // 0 = manual only
+  autoLiveSync: true, // automatically fetch latest official model roster, pricing, and live `agy usage` quotas
   budgets: {
     gemini5hUsd: 135,
     gemini7dUsd: 580,
@@ -35,8 +36,11 @@ export const DEFAULT_SETTINGS = {
     default: 512000,
     "gemini-4-neon": 512000,
     "gemini-4-carbon": 512000,
+    "gemini-helium": 512000,
     "gemini-4-argon": 512000,
     "gemini-4-hydrogen": 1000000,
+    "claude-opus-5-6": 1000000,
+    "claude-sonnet-5-6": 1000000,
     "claude-opus-5-5": 1000000,
     "claude-sonnet-5-5": 1000000,
   },
@@ -64,7 +68,7 @@ export const MODEL_COLORS = [
  */
 export const MODEL_CATALOG = {
   "gemini-4-neon": {
-    label: "Gemini 4 Neon",
+    label: "Gemini Neon",
     short: "gemini-4-neon",
     family: "Gemini",
     pool: "gemini",
@@ -75,37 +79,48 @@ export const MODEL_CATALOG = {
     output: 15.0,
   },
   "gemini-4-carbon": {
-    label: "Gemini 4 Carbon",
+    label: "Gemini Carbon",
     short: "gemini-4-carbon",
     family: "Gemini",
     pool: "gemini",
     color: "#34D399",
     contextLimit: 512000,
-    input: 2.0,
-    cache: 0.1,
-    output: 10.0,
+    input: 4.0,
+    cache: 0.2,
+    output: 20.0,
     phases: [
       { until: "2026-12-01T00:00:00Z", input: 2.0, cache: 0.1, output: 10.0, note: "11月推广价" },
       { from: "2026-12-01T00:00:00Z", input: 4.0, cache: 0.2, output: 20.0, note: "12月1日起正式价" },
     ],
   },
+  "gemini-helium": {
+    label: "Gemini Helium",
+    short: "gemini-helium",
+    family: "Gemini",
+    pool: "gemini",
+    color: "#38BDF8",
+    contextLimit: 512000,
+    input: 1.5,
+    cache: 0.075,
+    output: 7.5,
+  },
   "gemini-4-argon": {
-    label: "Gemini 4 Argon",
+    label: "Gemini Argon",
     short: "gemini-4-argon",
     family: "Gemini",
     pool: "gemini",
     color: "#22D3EE",
     contextLimit: 512000,
-    input: 2.0,
-    cache: 0.1,
-    output: 10.0,
+    input: 4.0,
+    cache: 0.2,
+    output: 20.0,
     phases: [
       { until: "2026-12-01T00:00:00Z", input: 2.0, cache: 0.1, output: 10.0, note: "11月推广价" },
       { from: "2026-12-01T00:00:00Z", input: 4.0, cache: 0.2, output: 20.0, note: "12月1日起正式价" },
     ],
   },
   "gemini-4-hydrogen": {
-    label: "Gemini 4 Hydrogen",
+    label: "Gemini Hydrogen",
     short: "gemini-4-hydrogen",
     family: "Gemini",
     pool: "gemini",
@@ -120,11 +135,33 @@ export const MODEL_CATALOG = {
     short: "gemini-4-helix",
     family: "Gemini",
     pool: "gemini",
-    color: "#38BDF8",
+    color: "#0EA5E9",
     contextLimit: 1000000,
     input: 0.3,
     cache: 0.015,
     output: 2.5,
+  },
+  "claude-opus-5-6": {
+    label: "Claude Opus 5.6",
+    short: "claude-opus-5-6",
+    family: "Claude",
+    pool: "claude",
+    color: "#FBBF24",
+    contextLimit: 1000000,
+    input: 4.0,
+    cache: 0.2,
+    output: 20.0,
+  },
+  "claude-sonnet-5-6": {
+    label: "Claude Sonnet 5.6",
+    short: "claude-sonnet-5-6",
+    family: "Claude",
+    pool: "claude",
+    color: "#818CF8",
+    contextLimit: 1000000,
+    input: 2.0,
+    cache: 0.1,
+    output: 10.0,
   },
   "claude-opus-5-5": {
     label: "Claude Opus 5.5",
@@ -218,6 +255,17 @@ export const MODEL_CATALOG = {
       { from: "2027-01-01T00:00:00Z", input: 1.5, cache: 0.15, output: 7.5, note: "2027正式价" },
     ],
   },
+  "gemini-3.7-flash": {
+    label: "Gemini 3.7 Flash",
+    short: "gemini-3.7-flash",
+    family: "Gemini",
+    pool: "gemini",
+    color: "#F59E0B",
+    contextLimit: 1000000,
+    input: 0.75,
+    cache: 0.075,
+    output: 3.75,
+  },
   "gemini-3.6-flash": {
     label: "Gemini 3.6 Flash",
     short: "gemini-3.6-flash",
@@ -289,53 +337,84 @@ export function normalizeModelKey(rawModel) {
 
   if (m.includes("neon")) return "gemini-4-neon";
   if (m.includes("carbon") || m === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  if (m.includes("helium")) return "gemini-helium";
   if (m.includes("argon")) return "gemini-4-argon";
   if (m.includes("hydrogen") || m.includes("flash-worker")) return "gemini-4-hydrogen";
   if (m.includes("helix")) return "gemini-4-helix";
 
+  if (m.includes("opus-5-6") || m.includes("opus-5.6")) return "claude-opus-5-6";
+  if (m.includes("sonnet-5-6") || m.includes("sonnet-5.6")) return "claude-sonnet-5-6";
   if (m.includes("opus-5-5") || m.includes("opus-5.5")) return "claude-opus-5-5";
   if (m.includes("sonnet-5-5") || m.includes("sonnet-5.5")) return "claude-sonnet-5-5";
   if (m.includes("haiku-5-5") || m.includes("haiku-5.5")) return "claude-haiku-5-5";
   if (m.includes("fable-5-2") || m.includes("fable-5.2")) return "claude-fable-5-2";
-  if (m.includes("opus-4-6") || m.includes("opus-4-5") || m.includes("opus-4-8")) return "claude-opus-4-6";
+  if (m.includes("opus-4-6") || m.includes("opus-4-5") || m.includes("opus-4-8") || m.includes("opus-4-7")) return "claude-opus-4-6";
   if (m.includes("sonnet-4-6") || m.includes("sonnet-4-5")) return "claude-sonnet-4-6";
   if (m.includes("gpt-oss") || m.includes("gpt-")) return "gpt-oss-120b";
 
-  if (m.includes("3.8-flash") || m.includes("3.7-flash")) return "gemini-3.8-flash";
-  if (m.includes("3.6-flash")) return "gemini-3.6-flash";
-  if (m.includes("3.5-flash")) return "gemini-3.5-flash";
-  if (m.includes("3.1-pro") || m.includes("gemini-pro")) return "gemini-3.1-pro";
-  if (m.includes("2.5-pro")) return "gemini-2.5-pro";
-  if (m.includes("2.5-flash")) return "gemini-2.5-flash";
+  if (m.includes("3.8-flash") || m.includes("3-8-flash")) return "gemini-3.8-flash";
+  if (m.includes("3.7-flash") || m.includes("3-7-flash")) return "gemini-3.7-flash";
+  if (m.includes("3.6-flash") || m.includes("3-6-flash")) return "gemini-3.6-flash";
+  if (m.includes("3.5-flash") || m.includes("3-5-flash")) return "gemini-3.5-flash";
+  if (m.includes("3.1-pro") || m.includes("3-1-pro") || m.includes("gemini-pro")) return "gemini-3.1-pro";
+  if (m.includes("2.5-pro") || m.includes("2-5-pro")) return "gemini-2.5-pro";
+  if (m.includes("2.5-flash") || m.includes("2-5-flash")) return "gemini-2.5-flash";
 
-  return m;
+  // Strip trailing effort suffixes for any newly released future model (e.g. gemini-5-lithium-xhigh -> gemini-5-lithium)
+  return m
+    .replace(/@default$/i, "")
+    .replace(/-(?:tiered-)?(?:xhigh|high|medium|low|max|none)$/i, "");
 }
 
-export function getModelInfo(rawModel, settings = DEFAULT_SETTINGS) {
+export function getModelInfo(rawModel, settings = DEFAULT_SETTINGS, liveCatalog = null) {
   const key = normalizeModelKey(rawModel);
   const catalog = MODEL_CATALOG[key];
+  const live = liveCatalog?.models?.[key] || null;
+  const cliInfo = liveCatalog?.cliModels?.byCanonical?.[key] || null;
   const custom = settings?.customPricing?.[key];
   const ctxLimit =
     settings?.contextLimits?.[key] ||
+    liveCatalog?.contextLimits?.[key] ||
     catalog?.contextLimit ||
+    live?.contextLimit ||
     settings?.contextLimits?.default ||
     512000;
 
-  if (catalog) {
+  if (catalog || live || cliInfo) {
+    const hash = [...key].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const isClaudeOrGpt = key.includes("claude") || key.includes("gpt");
+    const defaultIn = live?.input ?? catalog?.input ?? 2.0;
+    const defaultCache = live?.cache ?? catalog?.cache ?? Number((defaultIn * 0.05).toFixed(4));
+    const defaultOut = live?.output ?? catalog?.output ?? 10.0;
+
+    // Preserve historical promo phases (e.g. Nov 2026 promo) while letting live official pricing update post-promo rates
+    let phases = null;
+    if (!custom && catalog?.phases?.length) {
+      phases = catalog.phases.map((ph, idx) =>
+        live && idx === catalog.phases.length - 1 && ph.from && !ph.until
+          ? { ...ph, input: defaultIn, cache: defaultCache, output: defaultOut }
+          : ph
+      );
+    }
+
     return {
       key,
       raw: rawModel || key,
-      label: catalog.label,
-      short: catalog.short,
-      family: catalog.family,
-      pool: catalog.pool,
-      color: catalog.color,
+      label: cliInfo?.label || catalog?.label || live?.label || rawModel || key,
+      short: catalog?.short || key,
+      family: catalog?.family || live?.family || cliInfo?.family || (key.includes("gpt") ? "GPT" : isClaudeOrGpt ? "Claude" : "Gemini"),
+      pool: catalog?.pool || live?.pool || cliInfo?.pool || (isClaudeOrGpt ? "claude" : "gemini"),
+      color: catalog?.color || MODEL_COLORS[hash % MODEL_COLORS.length],
       contextLimit: ctxLimit,
-      baseInput: custom?.input ?? catalog.input,
-      baseCache: custom?.cache ?? catalog.cache,
-      baseOutput: custom?.output ?? catalog.output,
-      phases: custom ? null : catalog.phases || null,
+      baseInput: custom?.input ?? defaultIn,
+      baseCache: custom?.cache ?? defaultCache,
+      baseOutput: custom?.output ?? defaultOut,
+      phases,
       isCustom: Boolean(custom),
+      isLiveSynced: Boolean(live && !custom),
+      priceSource: custom ? "custom" : live?.source || "builtin",
+      availableInAccount: Boolean(cliInfo),
+      efforts: cliInfo?.efforts || [],
     };
   }
 
@@ -355,14 +434,18 @@ export function getModelInfo(rawModel, settings = DEFAULT_SETTINGS) {
     baseOutput: custom?.output ?? 10.0,
     phases: null,
     isCustom: Boolean(custom),
+    isLiveSynced: false,
+    priceSource: custom ? "custom" : "fallback",
+    availableInAccount: false,
+    efforts: [],
   };
 }
 
 /**
  * Resolve effective per-1M rates at a given ISO timestamp or epoch ms.
  */
-export function resolveRatesAt(rawModel, timestampMs, settings = DEFAULT_SETTINGS) {
-  const info = getModelInfo(rawModel, settings);
+export function resolveRatesAt(rawModel, timestampMs, settings = DEFAULT_SETTINGS, liveCatalog = null) {
+  const info = getModelInfo(rawModel, settings, liveCatalog);
   let input = info.baseInput;
   let cache = info.baseCache;
   let output = info.baseOutput;
@@ -394,8 +477,8 @@ export function resolveRatesAt(rawModel, timestampMs, settings = DEFAULT_SETTING
   };
 }
 
-export function computeStepCost(step, settings = DEFAULT_SETTINGS) {
-  const r = resolveRatesAt(step.model, step.tsMs, settings);
+export function computeStepCost(step, settings = DEFAULT_SETTINGS, liveCatalog = null) {
+  const r = resolveRatesAt(step.model, step.tsMs, settings, liveCatalog);
   const inputCost = (step.inputTokens / 1e6) * r.effectiveInput;
   const cacheCost = (step.cacheReadTokens / 1e6) * r.cacheRate;
   const outputCost = (step.outputTokens / 1e6) * r.outputRate;
@@ -416,26 +499,41 @@ export function computeStepCost(step, settings = DEFAULT_SETTINGS) {
   };
 }
 
-export function getCatalogList(settings = DEFAULT_SETTINGS) {
+export function getCatalogList(settings = DEFAULT_SETTINGS, liveCatalog = null, observedKeys = []) {
   const now = Date.now();
-  return Object.entries(MODEL_CATALOG).map(([key, entry]) => {
-    const active = resolveRatesAt(key, now, settings);
+  const keySet = new Set();
+  // Show currently available account models first, then observed models, then built-in + live catalog models
+  for (const k of liveCatalog?.cliModels?.canonicalKeys || []) keySet.add(k);
+  for (const k of observedKeys || []) {
+    if (k && k !== "unknown") keySet.add(normalizeModelKey(k));
+  }
+  for (const k of Object.keys(MODEL_CATALOG)) keySet.add(k);
+  for (const k of Object.keys(liveCatalog?.models || {})) keySet.add(k);
+
+  return [...keySet].map((key) => {
+    const active = resolveRatesAt(key, now, settings, liveCatalog);
+    const live = liveCatalog?.models?.[key] || null;
+    const builtin = MODEL_CATALOG[key] || null;
     return {
       key,
-      label: entry.label,
-      family: entry.family,
-      pool: entry.pool,
-      color: entry.color,
-      contextLimit: settings?.contextLimits?.[key] || entry.contextLimit,
+      label: active.label,
+      family: active.family,
+      pool: active.pool,
+      color: active.color,
+      contextLimit: active.contextLimit,
       input: active.baseInputRate,
       effectiveInput: active.effectiveInput,
       cache: active.cacheRate,
       output: active.outputRate,
-      defaultInput: entry.input,
-      defaultCache: entry.cache,
-      defaultOutput: entry.output,
+      defaultInput: live?.input ?? builtin?.input ?? active.baseInputRate,
+      defaultCache: live?.cache ?? builtin?.cache ?? active.cacheRate,
+      defaultOutput: live?.output ?? builtin?.output ?? active.outputRate,
       isCustom: active.isCustom,
-      phases: entry.phases || [],
+      isLiveSynced: active.isLiveSynced,
+      priceSource: active.priceSource,
+      availableInAccount: active.availableInAccount,
+      efforts: active.efforts,
+      phases: active.phases || [],
     };
   });
 }

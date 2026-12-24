@@ -11,6 +11,7 @@ import {
   resolveRatesAt,
 } from "./pricing.mjs";
 import { analyzeConversationContext } from "./context-analyzer.mjs";
+import { LiveSyncManager } from "./live-sync.mjs";
 
 const INDEX_VERSION = 2;
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
@@ -134,8 +135,30 @@ export class PulseStore {
     this._dirtyIndex = false;
     this._persistTimer = null;
     this._lastSyncMs = 0;
+    this.enableLiveSync = options.enableLiveSync !== false;
+    this.liveSync = new LiveSyncManager({
+      dataDir: this.dataDir,
+      onUpdate: () => {
+        this.revision++;
+      },
+    });
+    if (options.initialLiveState) {
+      this.liveSync.state = { ...this.liveSync.state, ...options.initialLiveState };
+    }
 
     this._loadDiskIndex();
+  }
+
+  getLiveCatalog() {
+    return this.liveSync.getState();
+  }
+
+  async syncLiveData(opts = {}) {
+    if (!this.enableLiveSync) return { skipped: true };
+    return this.liveSync.syncAll({
+      ...opts,
+      allowRemote: opts.allowRemote ?? this.settings.autoLiveSync !== false,
+    });
   }
 
   getBrainDir() {
@@ -577,6 +600,12 @@ export class PulseStore {
       this.revision++;
       this._schedulePersistIndex();
     }
+    if (this.enableLiveSync) {
+      this.liveSync.maybeBackgroundSync({
+        hasNewSteps: changed,
+        allowRemote: this.settings.autoLiveSync !== false,
+      });
+    }
     return changed;
   }
 
@@ -667,10 +696,11 @@ export class PulseStore {
   _getAllEnrichedSteps() {
     const all = [];
     const allQuotaHints = [];
+    const liveCatalog = this.getLiveCatalog();
     for (const entry of this.convCache.values()) {
       for (const s of entry.steps) {
         const timing = this._lookupTiming(s);
-        const costInfo = computeStepCost(s, this.settings);
+        const costInfo = computeStepCost(s, this.settings, liveCatalog);
         all.push({
           ...s,
           modelKey: costInfo.modelKey,
@@ -748,6 +778,9 @@ export class PulseStore {
       return peak;
     };
 
+    const liveCatalog = this.getLiveCatalog();
+    const liveUsage = liveCatalog?.liveUsage || null;
+    const liveDetectedResets = Array.isArray(liveCatalog?.liveDetectedResets) ? liveCatalog.liveDetectedResets : [];
     const savedAnchors = this.settings.quotaAnchors || {};
     const savedBonusResets = Array.isArray(this.settings.bonusResets) ? this.settings.bonusResets : [];
 
@@ -938,9 +971,66 @@ export class PulseStore {
         }
       }
 
+      // Merge live CLI auto-detected bonus resets (when `agy usage` remaining jumps up mid-window)
+      for (const lr of liveDetectedResets) {
+        if (!lr || lr.pool !== pool || !Number.isFinite(lr.atMs)) continue;
+        const wiped5h = sumPoolBetween(pool, lr.atMs - FIVE_HOURS_MS, lr.atMs - 1).cost;
+        const wiped7d = sumPoolBetween(pool, lr.atMs - SEVEN_DAYS_MS, lr.atMs - 1).cost;
+        pushReset({
+          ...lr,
+          wiped5hUsd: Number(wiped5h.toFixed(2)),
+          wiped7dUsd: lr.scope === "both" ? Number(wiped7d.toFixed(2)) : 0,
+        });
+      }
+
       detectedResets.sort((a, b) => a.atMs - b.atMs);
       const latestReset5h = [...detectedResets].reverse().find((r) => r.scope === "5h" || r.scope === "both") || null;
       const latestReset7d = [...detectedResets].reverse().find((r) => r.scope === "7d" || r.scope === "both") || null;
+
+      // Live official CLI quota buckets (`agy usage --json`)
+      const liveGroup = liveUsage?.groups?.[pool] || null;
+      const live5h = liveGroup?.win5h || null;
+      const live7d = liveGroup?.win7d || null;
+      const liveFetchedAt = liveUsage?.fetchedAtMs || 0;
+
+      let liveInferred5h = null;
+      let live5hUsedPct = 0;
+      if (live5h && Number.isFinite(live5h.remainingFraction) && live5h.resetAtMs && liveFetchedAt > 0) {
+        const usedFrac = 1 - live5h.remainingFraction;
+        live5hUsedPct = usedFrac * 100;
+        if (usedFrac >= 0.1) {
+          let winStart = live5h.resetAtMs - FIVE_HOURS_MS;
+          if (latestReset5h && latestReset5h.atMs > winStart && latestReset5h.atMs <= liveFetchedAt) {
+            winStart = latestReset5h.atMs;
+          }
+          const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
+          if (agg.cost >= 0.5) {
+            const candidate = agg.cost / usedFrac;
+            if (!med5h || candidate <= med5h * 2.2) {
+              liveInferred5h = candidate;
+            }
+          }
+        }
+      }
+
+      let liveInferred7d = null;
+      if (live7d && Number.isFinite(live7d.remainingFraction) && live7d.resetAtMs && liveFetchedAt > 0) {
+        const usedFrac = 1 - live7d.remainingFraction;
+        if (usedFrac >= 0.1) {
+          let winStart = live7d.resetAtMs - SEVEN_DAYS_MS;
+          if (latestReset7d && latestReset7d.atMs > winStart && latestReset7d.atMs <= liveFetchedAt) {
+            winStart = latestReset7d.atMs;
+          }
+          const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
+          if (agg.cost >= 1) {
+            const candidate = agg.cost / usedFrac;
+            const expected7dMax = (med5h || (pool === "claude" ? 15 : 150)) * (pool === "claude" ? 6 : 8);
+            if (candidate <= expected7dMax) {
+              liveInferred7d = candidate;
+            }
+          }
+        }
+      }
 
       // Snap manual 7d anchor's approximate (hour-truncated) start to exact detected reset timestamp if within ±90m
       let effectiveManual7dStart =
@@ -1024,15 +1114,24 @@ export class PulseStore {
       let cap5hUsd = cfg5h;
       let cap5hSource = "manual";
       if (autoMode) {
-        if (manualInferred5h && manualInferred5h >= 2 && (manual5hUsedPct >= 25 || !med5h)) {
+        if (liveInferred5h && liveInferred5h >= 2 && (live5hUsedPct >= 20 || !med5h)) {
+          cap5hUsd = roundNiceUsd(liveInferred5h);
+          cap5hSource = "live_cli";
+        } else if (manualInferred5h && manualInferred5h >= 2 && (manual5hUsedPct >= 25 || !med5h)) {
           cap5hUsd = roundNiceUsd(manualInferred5h);
           cap5hSource = "calibrated";
         } else if (med5h && med5h >= 2) {
           cap5hUsd = roundNiceUsd(med5h);
           cap5hSource = "anchor";
+        } else if (liveInferred5h && liveInferred5h >= 2) {
+          cap5hUsd = roundNiceUsd(liveInferred5h);
+          cap5hSource = "live_cli";
         } else if (manualInferred5h && manualInferred5h >= 2) {
           cap5hUsd = roundNiceUsd(manualInferred5h);
           cap5hSource = "calibrated";
+        } else if (liveInferred7d && liveInferred7d >= 5) {
+          cap5hUsd = roundNiceUsd(liveInferred7d / defaultWeeklyRatio);
+          cap5hSource = "live_cli";
         } else if (peak5h > 0) {
           cap5hUsd = roundNiceUsd(Math.max(def5h, peak5h / 0.78));
           cap5hSource = "estimated";
@@ -1047,26 +1146,40 @@ export class PulseStore {
       let cap7dSource = "manual";
       const med7d = median(samples7d);
       if (autoMode) {
-        if (manualInferred7d && manualInferred7d >= 5) {
+        if (liveInferred7d && liveInferred7d >= 5) {
+          cap7dUsd = roundNiceUsd(liveInferred7d);
+          cap7dSource = "live_cli";
+        } else if (manualInferred7d && manualInferred7d >= 5) {
           cap7dUsd = roundNiceUsd(manualInferred7d);
           cap7dSource = "calibrated";
         } else if (med7d && med7d >= 5) {
           cap7dUsd = roundNiceUsd(med7d);
           cap7dSource = "anchor";
         } else {
-          const from5h = (med5h || manualInferred5h) ? (med5h || manualInferred5h) * defaultWeeklyRatio : def7d;
+          const from5h = (med5h || liveInferred5h || manualInferred5h)
+            ? (med5h || liveInferred5h || manualInferred5h) * defaultWeeklyRatio
+            : def7d;
           const fromPeak = peak7d > 0 ? peak7d / 0.78 : 0;
           cap7dUsd = roundNiceUsd(Math.max(from5h, fromPeak, def7d));
-          cap7dSource = (med5h || manualInferred5h || peak7d > 0) ? "estimated" : "default";
+          cap7dSource = (med5h || liveInferred5h || manualInferred5h || peak7d > 0) ? "estimated" : "default";
         }
       }
 
-      // 3. Determine CURRENT active 5h window (pick most recent anchor between manual calibration, manual bonus reset, and log notices)
+      // 3. Determine CURRENT active 5h window (prefer live `agy usage --json`, then newest anchor)
       const latestLog5h = hints5h.length ? hints5h.reduce((a, b) => (b.tsMs > a.tsMs ? b : a)) : null;
       const candidates5h = [];
       if (latestLog5h) candidates5h.push({ tsMs: latestLog5h.tsMs, resetsAtMs: latestLog5h.resetsAtMs, remainingPct: latestLog5h.remainingPct, origin: "log" });
       if (manual5hAnchor && Number.isFinite(manual5hAnchor.resetsAtMs)) {
         candidates5h.push({ tsMs: manual5hAnchor.observedAtMs || nowMs, resetsAtMs: manual5hAnchor.resetsAtMs, remainingPct: manual5hAnchor.remainingPct, origin: "calibrated" });
+      }
+      if (live5h && liveFetchedAt > 0 && Number.isFinite(live5h.remainingPct)) {
+        candidates5h.push({
+          tsMs: liveFetchedAt,
+          resetsAtMs: live5h.resetAtMs || null,
+          remainingPct: live5h.remainingPct,
+          origin: "live_cli",
+          idleWindow: !live5h.resetAtMs && live5h.remainingPct >= 99.9,
+        });
       }
       if (latestReset5h && latestReset5h.manual && nowMs - latestReset5h.atMs < FIVE_HOURS_MS) {
         candidates5h.push({ tsMs: latestReset5h.atMs, resetsAtMs: latestReset5h.atMs + FIVE_HOURS_MS, remainingPct: 100, origin: "bonus_reset" });
@@ -1079,11 +1192,16 @@ export class PulseStore {
       let lastResetAt = null;
 
       if (best5h) {
-        if (nowMs < best5h.resetsAtMs) {
+        if (best5h.idleWindow) {
+          const afterIdle = sumPoolBetween(pool, best5h.tsMs + 1, nowMs);
+          active5hStart = afterIdle.firstTs ?? best5h.tsMs;
+          active5hResetAt = afterIdle.firstTs ? afterIdle.firstTs + FIVE_HOURS_MS : null;
+          active5hAnchor = best5h;
+        } else if (best5h.resetsAtMs && nowMs < best5h.resetsAtMs) {
           active5hStart = best5h.resetsAtMs - FIVE_HOURS_MS;
           active5hResetAt = best5h.resetsAtMs;
           active5hAnchor = best5h;
-        } else {
+        } else if (best5h.resetsAtMs) {
           lastResetAt = best5h.resetsAtMs;
           const afterReset = sumPoolBetween(pool, Math.max(lastResetAt, nowMs - FIVE_HOURS_MS), nowMs);
           if (afterReset.firstTs !== null) {
@@ -1125,6 +1243,15 @@ export class PulseStore {
       if (manual7dAnchor && Number.isFinite(effectiveManual7dReset)) {
         candidates7d.push({ tsMs: manual7dAnchor.observedAtMs || nowMs, resetsAtMs: effectiveManual7dReset, remainingPct: manual7dAnchor.remainingPct, origin: "calibrated" });
       }
+      if (live7d && liveFetchedAt > 0 && Number.isFinite(live7d.remainingPct)) {
+        candidates7d.push({
+          tsMs: liveFetchedAt,
+          resetsAtMs: live7d.resetAtMs || null,
+          remainingPct: live7d.remainingPct,
+          origin: "live_cli",
+          idleWindow: !live7d.resetAtMs && live7d.remainingPct >= 99.9,
+        });
+      }
       if (latestReset7d && latestReset7d.manual && nowMs - latestReset7d.atMs < SEVEN_DAYS_MS) {
         candidates7d.push({ tsMs: latestReset7d.atMs, resetsAtMs: latestReset7d.atMs + SEVEN_DAYS_MS, remainingPct: 100, origin: "bonus_reset" });
       }
@@ -1135,11 +1262,16 @@ export class PulseStore {
       let active7dAnchor = null;
 
       if (best7d) {
-        if (nowMs < best7d.resetsAtMs) {
+        if (best7d.idleWindow) {
+          const afterIdle = sumPoolBetween(pool, best7d.tsMs + 1, nowMs);
+          active7dStart = afterIdle.firstTs ?? best7d.tsMs;
+          active7dResetAt = afterIdle.firstTs ? afterIdle.firstTs + SEVEN_DAYS_MS : null;
+          active7dAnchor = best7d;
+        } else if (best7d.resetsAtMs && nowMs < best7d.resetsAtMs) {
           active7dStart = best7d.resetsAtMs - SEVEN_DAYS_MS;
           active7dResetAt = best7d.resetsAtMs;
           active7dAnchor = best7d;
-        } else {
+        } else if (best7d.resetsAtMs) {
           const afterReset = sumPoolBetween(pool, Math.max(best7d.resetsAtMs, nowMs - SEVEN_DAYS_MS), nowMs);
           if (afterReset.firstTs !== null) {
             active7dStart = afterReset.firstTs;
@@ -1181,6 +1313,7 @@ export class PulseStore {
       const lastPoolStep = poolSteps.length ? poolSteps[poolSteps.length - 1] : null;
       const suspectedLive5hReset =
         (cap5hSource === "anchor" || cap5hSource === "calibrated") &&
+        active5hAnchor?.origin !== "live_cli" &&
         cur5h.cost > cap5hUsd * 1.18 &&
         !recentLowQuota5h &&
         lastPoolStep?.status === "DONE" &&
@@ -1193,7 +1326,13 @@ export class PulseStore {
 
       const buildWin = (cur, capUsd, remUsd, remPct, resetAt, source, anchorCount, lastReset, activeOrigin, bonusEv, suspectedBonus) => {
         const effectiveSource =
-          activeOrigin === "bonus_reset" ? "bonus_reset" : activeOrigin === "calibrated" ? "calibrated" : source;
+          activeOrigin === "live_cli"
+            ? "live_cli"
+            : activeOrigin === "bonus_reset"
+              ? "bonus_reset"
+              : activeOrigin === "calibrated"
+                ? "calibrated"
+                : source;
         const exceededUsd = remUsd > 0 ? 0 : Math.max(0, Number((cur.cost - capUsd).toFixed(2)));
         const usedPct = Number((100 - remPct).toFixed(1));
         return {
@@ -1232,7 +1371,7 @@ export class PulseStore {
     for (const h of hints) {
       if (h.resetsAtMs <= nowMs) continue;
       if (!activeHintsMap.has(h.modelKey) || h.tsMs > activeHintsMap.get(h.modelKey).observedAt) {
-        const info = getModelInfo(h.model, this.settings);
+        const info = getModelInfo(h.model, this.settings, liveCatalog);
         activeHintsMap.set(h.modelKey, {
           modelKey: h.modelKey,
           modelLabel: info.label,
@@ -1296,6 +1435,7 @@ export class PulseStore {
     }
 
     const nowMs = Date.now();
+    const liveCatalog = this.getLiveCatalog();
     const rangeStartMs = this._getRangeStartMs(range, nowMs);
     const cycleBounds = getBillingCycleBounds(nowMs, this.settings.subscription?.billingDay || 1);
     const cycleStartMs = cycleBounds.startMs;
@@ -1483,7 +1623,7 @@ export class PulseStore {
 
       let ma = modelAgg.get(s.modelKey);
       if (!ma) {
-        const info = getModelInfo(s.model, this.settings);
+        const info = getModelInfo(s.model, this.settings, liveCatalog);
         ma = {
           key: info.key,
           label: info.label,
@@ -1678,7 +1818,7 @@ export class PulseStore {
       let poolCycleUsedUsd = 0;
       let poolCycleUsedTokens = 0;
       for (const [mk, cm] of cycleByModel.entries()) {
-        const info = getModelInfo(mk, this.settings);
+        const info = getModelInfo(mk, this.settings, liveCatalog);
         if (info.pool === poolKey) {
           poolCycleUsedUsd += cm.costUsd;
           poolCycleUsedTokens += cm.tokens;
@@ -1717,18 +1857,22 @@ export class PulseStore {
           ? Math.max(0, Number((100 - (poolCycleUsedUsd / poolCycleQuotaUsd) * 100).toFixed(1)))
           : 0;
 
+      const cliPoolKeys = (liveCatalog?.cliModels?.canonicalKeys || []).filter(
+        (k) => getModelInfo(k, this.settings, liveCatalog).pool === poolKey
+      );
       const usedPoolModels = [...allTimeByModel.entries()]
-        .filter(([k]) => k !== "unknown" && getModelInfo(k, this.settings).pool === poolKey)
+        .filter(([k]) => k !== "unknown" && getModelInfo(k, this.settings, liveCatalog).pool === poolKey)
         .sort((a, b) => b[1].tokens - a[1].tokens)
         .map(([k]) => k);
       const keys = [];
-      for (const k of [...usedPoolModels, ...featuredKeys]) {
+      const maxPoolModels = cliPoolKeys.length > 0 ? cliPoolKeys.length : poolKey === "gemini" ? 4 : 3;
+      for (const k of [...cliPoolKeys, ...usedPoolModels, ...featuredKeys]) {
         if (!keys.includes(k)) keys.push(k);
-        if (keys.length >= (poolKey === "gemini" ? 4 : 3)) break;
+        if (keys.length >= maxPoolModels) break;
       }
 
       const modelEstimates = keys.map((key) => {
-        const r = resolveRatesAt(key, nowMs, this.settings);
+        const r = resolveRatesAt(key, nowMs, this.settings, liveCatalog);
         const obs = allTimeByModel.get(key);
         const cyc = cycleByModel.get(key);
         const useObserved = obs && obs.steps >= 20 && obs.tokens > 0 && obs.costUsd > 0;
@@ -1743,6 +1887,7 @@ export class PulseStore {
           short: r.short,
           color: r.color,
           pool: poolKey,
+          availableInAccount: r.availableInAccount,
           weeklyRemainingTokens:
             blendedPerMillionUsd > 0 ? Math.round((win7d.remainingUsd / blendedPerMillionUsd) * 1e6) : 0,
           fiveHourRemainingTokens:
@@ -1764,6 +1909,7 @@ export class PulseStore {
         pool: poolKey,
         name: displayName,
         color: accentColor,
+        members: liveCatalog?.liveUsage?.groups?.[poolKey]?.members || [],
         win5h,
         win7d,
         extraResets: extraResets || [],
@@ -1787,13 +1933,12 @@ export class PulseStore {
       gemini: buildPoolBundle("gemini", "Gemini 模型池", "#5B9BFF", rw.gemini5h, rw.gemini7d, quotaInference.extraResetsByPool.gemini, [
         "gemini-4-neon",
         "gemini-4-carbon",
+        "gemini-helium",
         "gemini-4-hydrogen",
-        "gemini-4-argon",
       ]),
       claude: buildPoolBundle("claude", "Claude & GPT 模型池", "#A78BFA", rw.claude5h, rw.claude7d, quotaInference.extraResetsByPool.claude, [
         "claude-opus-5-5",
         "claude-sonnet-5-5",
-        "gpt-oss-120b",
       ]),
     };
 
@@ -1805,7 +1950,7 @@ export class PulseStore {
       .slice(0, 40)
       .map((c) => {
         const meta = this.getConversationMeta(c.cid);
-        const mInfo = getModelInfo(c.lastModel, this.settings);
+        const mInfo = getModelInfo(c.lastModel, this.settings, liveCatalog);
         return {
           cid: c.cid,
           title: meta.title || (meta.agentName ? `@${meta.agentName}` : c.cid.slice(0, 8)),
@@ -1834,7 +1979,7 @@ export class PulseStore {
     if (targetCid && convTotals.has(targetCid)) {
       const ct = convTotals.get(targetCid);
       const meta = this.getConversationMeta(targetCid);
-      const ctxAnalysis = analyzeConversationContext(this.getBrainDir(), targetCid, this.settings);
+      const ctxAnalysis = analyzeConversationContext(this.getBrainDir(), targetCid, this.settings, liveCatalog);
       const lastStep = ct.lastStep;
       latestSession = {
         cid: targetCid,
@@ -1935,7 +2080,26 @@ export class PulseStore {
       latestSession,
       recentSessions,
       settings: this.settings,
-      pricingCatalog: getCatalogList(this.settings),
+      pricingCatalog: getCatalogList(this.settings, liveCatalog, [...allTimeByModel.keys()]),
+      liveMeta: {
+        autoLiveSync: this.settings.autoLiveSync !== false,
+        lastCatalogSyncAt: liveCatalog?.lastCatalogSyncAt || 0,
+        lastCliModelsSyncAt: liveCatalog?.lastCliModelsSyncAt || 0,
+        lastUsageSyncAt: liveCatalog?.lastUsageSyncAt || 0,
+        sources: liveCatalog?.sources || {},
+        availableReasoningModels: liveCatalog?.cliModels?.reasoningModelCount ?? null,
+        availableVariants: liveCatalog?.cliModels?.variantCount ?? null,
+        availableOrchestrators: liveCatalog?.cliModels?.orchestratorCount ?? null,
+        availableModels: Object.values(liveCatalog?.cliModels?.byCanonical || {}),
+        docsModelCount: (liveCatalog?.docsModels || []).length,
+        liveUsageActive: Boolean(
+          liveCatalog?.liveUsage?.groups?.gemini || liveCatalog?.liveUsage?.groups?.claude
+        ),
+        poolMembers: {
+          gemini: liveCatalog?.liveUsage?.groups?.gemini?.members || [],
+          claude: liveCatalog?.liveUsage?.groups?.claude?.members || [],
+        },
+      },
       stopErrorCount: this.timingCache.stopErrors.length,
     };
   }
@@ -1955,7 +2119,7 @@ export class PulseStore {
       cid = latest;
     }
     if (!cid) return null;
-    const analysis = analyzeConversationContext(this.getBrainDir(), cid, this.settings);
+    const analysis = analyzeConversationContext(this.getBrainDir(), cid, this.settings, this.getLiveCatalog());
     if (!analysis) return null;
     const meta = this.getConversationMeta(cid);
     return {
@@ -1970,6 +2134,7 @@ export class PulseStore {
     this.sync();
     const range = params.range || "all";
     const nowMs = Date.now();
+    const liveCatalog = this.getLiveCatalog();
     const rangeStartMs = this._getRangeStartMs(range, nowMs);
     const { all } = this._getAllEnrichedSteps();
 
@@ -2022,7 +2187,7 @@ export class PulseStore {
       const prompt = c.inputTokens + c.cacheReadTokens;
       const primaryModelKey =
         Object.entries(c.models).sort((a, b) => b[1] - a[1])[0]?.[0] || "unknown";
-      const mInfo = getModelInfo(primaryModelKey, this.settings);
+      const mInfo = getModelInfo(primaryModelKey, this.settings, this.getLiveCatalog());
       const formatted = {
         ...c,
         displayTitle: c.title || (c.agentName ? `@${c.agentName}` : c.cid.slice(0, 8)),
@@ -2100,6 +2265,7 @@ export class PulseStore {
     const pageSize = Math.min(100, Math.max(10, Number(params.pageSize || 50)));
 
     const nowMs = Date.now();
+    const liveCatalog = this.getLiveCatalog();
     const rangeStartMs = this._getRangeStartMs(range, nowMs);
     const { all } = this._getAllEnrichedSteps();
 
@@ -2120,7 +2286,7 @@ export class PulseStore {
         if (!hay.includes(search)) continue;
       }
 
-      const info = getModelInfo(s.model, this.settings);
+      const info = getModelInfo(s.model, this.settings, this.getLiveCatalog());
       const prompt = s.inputTokens + s.cacheReadTokens;
       matched.push({
         cid: s.cid,

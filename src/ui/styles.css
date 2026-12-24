@@ -1624,6 +1624,27 @@ html.theme-ready .app-shell {
   text-align: right;
   font-size: 12px;
 }
+.sync-sources {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--r-pill);
+  background: var(--bg-page);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+}
+.sync-pill strong {
+  color: var(--fg-primary);
+  font-weight: 600;
+}
 .bonus-resets-bar {
   margin-top: 10px;
   padding-top: 10px;

@@ -5,6 +5,13 @@ import path from "node:path";
 import os from "node:os";
 import { PulseStore } from "../src/store.mjs";
 import { computeStepCost, normalizeModelKey, resolveRatesAt } from "../src/pricing.mjs";
+import {
+  parseAgyModelsOutput,
+  parseAgyUsageOutput,
+  parseAntigravityModelsMarkdown,
+  parseClaudePricingMarkdown,
+  parseGooglePricingMarkdown,
+} from "../src/live-sync.mjs";
 
 function makeTempEnv() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pulse-test-"));
@@ -88,7 +95,7 @@ test("incremental byte-offset indexer, cache anomaly detection, and unchanged re
       },
     ]);
 
-    const store = new PulseStore({ antigravityDir: agyDir, dataDir });
+    const store = new PulseStore({ antigravityDir: agyDir, dataDir, enableLiveSync: false });
     const snap1 = store.getOverviewSnapshot({ range: "all" });
     assert.equal(snap1.unchanged, false);
     assert.equal(snap1.kpi.requests, 3);
@@ -178,7 +185,7 @@ test("auto quota inference derives 5h pool from [quota] anchor, resets after bou
       },
     ]);
 
-    const store = new PulseStore({ antigravityDir: agyDir, dataDir });
+    const store = new PulseStore({ antigravityDir: agyDir, dataDir, enableLiveSync: false });
     const snap = store.getOverviewSnapshot({ range: "all" });
 
     // Expired low-quota warning must NOT show in active alerts
@@ -251,7 +258,7 @@ test("View Usage manual calibration anchors infer independent Gemini and Claude/
       },
     ]);
 
-    const store = new PulseStore({ antigravityDir: agyDir, dataDir });
+    const store = new PulseStore({ antigravityDir: agyDir, dataDir, enableLiveSync: false });
     store.saveSettings({
       quotaAnchors: {
         gemini7d: { remainingPct: 50, resetsAtMs: obsMs + 6 * 86400000, observedAtMs: obsMs },
@@ -303,7 +310,7 @@ test("auto-detects mid-session official extra reset from window restart & exclud
       { step_index: 6, type: "SYSTEM_MESSAGE", content: `[quota] model gemini-4-neon-xhigh is low on quota (15% remaining, resets at ${new Date(tResets2).toISOString()})`, created_at: new Date(tResets1 + 2 * 3600000).toISOString() },
     ]);
 
-    const store = new PulseStore({ antigravityDir: agyDir, dataDir });
+    const store = new PulseStore({ antigravityDir: agyDir, dataDir, enableLiveSync: false });
     const snap = store.getOverviewSnapshot({ range: "all" });
 
     assert.equal(snap.quotaPools.gemini.extraResets.length, 1);
@@ -316,6 +323,184 @@ test("auto-detects mid-session official extra reset from window restart & exclud
     assert.ok(snap.quotaPools.gemini.cycle.bonusQuotaUsd >= 89);
     // Claude pool unaffected
     assert.equal(snap.quotaPools.claude.extraResets.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("live-sync parsers accurately extract agy models, agy usage, and first-party pricing docs", () => {
+  const modelsOut =
+    "\r⠋ Fetching available models...\rgemini-4-neon-xhigh\tGemini Neon (XHigh)\n" +
+    "gemini-4-neon-high\tGemini Neon (High)\n" +
+    "gemini-helium-xhigh           Gemini Helium (XHigh)\n" +
+    "gemini-helium-low\tGemini Helium (Low)\n" +
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" +
+    "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+  const parsedModels = parseAgyModelsOutput(modelsOut);
+  assert.equal(parsedModels.reasoningModelCount, 3);
+  assert.equal(parsedModels.orchestratorCount, 1);
+  assert.equal(parsedModels.variantCount, 6);
+  assert.deepEqual(parsedModels.canonicalKeys, ["gemini-4-neon", "gemini-helium", "claude-opus-5-5"]);
+  assert.deepEqual(parsedModels.byCanonical["gemini-helium"].efforts, ["xhigh", "low"]);
+
+  const usageJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini Neon, Gemini Helium",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.25, reset_time: "2026-12-30T00:00:00Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-24T15:00:00Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5, reset_time: "2026-12-29T00:00:00Z" },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const parsedUsage = parseAgyUsageOutput(usageJson, Date.parse("2026-12-24T10:00:00Z"));
+  assert.equal(parsedUsage.groups.gemini.win7d.remainingPct, 25);
+  assert.equal(parsedUsage.groups.gemini.win5h.remainingPct, 90);
+  assert.deepEqual(parsedUsage.groups.gemini.members, ["Gemini Neon", "Gemini Helium"]);
+  assert.equal(parsedUsage.groups.claude.win5h.remainingPct, 100);
+  assert.equal(parsedUsage.groups.claude.win5h.resetAtMs, null);
+
+  const googleMd = `
+## Gemini Helium {#gemini-helium}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Free</th><th>$1.50</th></tr>
+<tr><td>Output price (including thinking tokens)</td><td>Free</td><td>$7.50</td></tr>
+<tr><td>Context caching price</td><td>Free</td><td>$0.075</td></tr>
+</tbody></table>
+`;
+  const gPrices = parseGooglePricingMarkdown(googleMd);
+  assert.equal(gPrices["gemini-helium"].input, 1.5);
+  assert.equal(gPrices["gemini-helium"].cache, 0.075);
+  assert.equal(gPrices["gemini-helium"].output, 7.5);
+
+  const claudeMd = `
+| Claude Opus 5.6 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok<sup>2</sup> | $20 / MTok |
+| Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.10 / MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |
+| Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.50 / MTok | $0.625 / MTok | $1 / MTok | $0.05 / MTok | $2.50 / MTok |
+`;
+  const cPrices = parseClaudePricingMarkdown(claudeMd);
+  assert.equal(cPrices["claude-opus-5-6"].input, 4);
+  assert.equal(cPrices["claude-opus-5-6"].cache, 0.2);
+  assert.equal(cPrices["claude-opus-5-6"].output, 20);
+  assert.equal(cPrices["claude-haiku-5-5"].input, 0.1);
+  assert.equal(cPrices["claude-haiku-5-5"].output, 0.5);
+
+  const agyMd = `
+| Model | Free | Pro | Ultra | Enterprise |
+| --- | --- | --- | --- | --- |
+| ![](/img.png)[Gemini Helium](/blog/helium) | ✅ | ✅ | ✅ | ✅ |
+### Gemini Helium
+*   **Context window**: Up to 512K tokens.
+`;
+  const agyParsed = parseAntigravityModelsMarkdown(agyMd);
+  assert.equal(agyParsed.contextLimits["gemini-helium"], 512000);
+  assert.equal(agyParsed.docsModels[0].key, "gemini-helium");
+});
+
+test("PulseStore integrates live CLI quota & dynamic live pricing for newly released models", () => {
+  const { tmp, agyDir, dataDir } = makeTempEnv();
+  try {
+    const cid = "55555555-5555-5555-5555-555555555555";
+    const now = Date.now();
+    const obs = now - 30_000;
+    const stepTs = obs - 10 * 60_000;
+
+    // Newly released model priced dynamically via liveCatalog at $2/M in, $0.10/M cache, $10/M out => 150M input = $300
+    writeTranscript(agyDir, cid, [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-5-lithium-xhigh",
+        input_tokens: 150_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(stepTs).toISOString(),
+      },
+    ]);
+
+    const store = new PulseStore({
+      antigravityDir: agyDir,
+      dataDir,
+      enableLiveSync: false,
+      initialLiveState: {
+        lastCatalogSyncAt: obs,
+        lastCliModelsSyncAt: obs,
+        lastUsageSyncAt: obs,
+        models: {
+          "gemini-5-lithium": {
+            key: "gemini-5-lithium",
+            label: "Gemini 5 Lithium",
+            family: "Gemini",
+            pool: "gemini",
+            input: 2.0,
+            cache: 0.1,
+            output: 10.0,
+            source: "ai.google.dev",
+          },
+        },
+        contextLimits: { "gemini-5-lithium": 1_000_000 },
+        cliModels: {
+          canonicalKeys: ["gemini-5-lithium", "claude-opus-5-5"],
+          byCanonical: {
+            "gemini-5-lithium": { key: "gemini-5-lithium", label: "Gemini 5 Lithium", family: "Gemini", pool: "gemini", efforts: ["high", "xhigh"] },
+            "claude-opus-5-5": { key: "claude-opus-5-5", label: "Claude Opus 5.5", family: "Claude", pool: "claude", efforts: ["high"] },
+          },
+          reasoningModelCount: 2,
+          orchestratorCount: 0,
+          variantCount: 3,
+        },
+        liveUsage: {
+          fetchedAtMs: obs,
+          groups: {
+            gemini: {
+              pool: "gemini",
+              members: ["Gemini 5 Lithium"],
+              win7d: { remainingFraction: 0.5, remainingPct: 50, resetAtMs: obs + 5 * 86400000 },
+              win5h: { remainingFraction: 0.5, remainingPct: 50, resetAtMs: obs + 4 * 3600000 },
+            },
+            claude: {
+              pool: "claude",
+              members: ["Claude Opus 5.5"],
+              win7d: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+              win5h: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+            },
+          },
+        },
+      },
+    });
+
+    const snap = store.getOverviewSnapshot({ range: "all" });
+    assert.equal(snap.kpi.costUsd, 300);
+    assert.equal(snap.liveMeta.availableReasoningModels, 2);
+    assert.equal(snap.liveMeta.liveUsageActive, true);
+    // $300 spent at 50% remaining => live inferred weekly cap = $600!
+    assert.equal(snap.quotaPools.gemini.win7d.source, "live_cli");
+    assert.equal(snap.quotaPools.gemini.win7d.budgetUsd, 600);
+    assert.equal(snap.quotaPools.gemini.win7d.remainingUsd, 300);
+    // Dynamic new model appears in pricingCatalog with live price & availableInAccount flag
+    const lith = snap.pricingCatalog.find((m) => m.key === "gemini-5-lithium");
+    assert.ok(lith);
+    assert.equal(lith.availableInAccount, true);
+    assert.equal(lith.isLiveSynced, true);
+    assert.equal(lith.contextLimit, 1_000_000);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -107,7 +107,7 @@ function getLocalRulesAndMcpBaseline() {
  * transcript_full.jsonl (falling back to transcript.jsonl).
  * Cached by file mtimeMs + size for sub-millisecond repeat calls.
  */
-export function analyzeConversationContext(brainDir, cid, settings) {
+export function analyzeConversationContext(brainDir, cid, settings, liveCatalog = null) {
   const fullPath = path.join(brainDir, cid, ".system_generated", "logs", "transcript_full.jsonl");
   const compactPath = path.join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl");
   const targetPath = fs.existsSync(fullPath) ? fullPath : compactPath;
@@ -117,8 +117,9 @@ export function analyzeConversationContext(brainDir, cid, settings) {
   }
 
   const stat = fs.statSync(targetPath);
+  const liveCtxSig = liveCatalog?.lastCatalogSyncAt || 0;
   const cached = analysisCache.get(cid);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.liveCtxSig === liveCtxSig) {
     return cached.result;
   }
 
@@ -156,7 +157,7 @@ export function analyzeConversationContext(brainDir, cid, settings) {
   const actualContext =
     Number(lastPlanner.input_tokens || 0) + Number(lastPlanner.cache_read_tokens || 0);
   const lastModel = lastPlanner.model || firstPlanner?.model || "unknown";
-  const modelInfo = getModelInfo(lastModel, settings);
+  const modelInfo = getModelInfo(lastModel, settings, liveCatalog);
   const windowLimit = modelInfo.contextLimit || 512000;
 
   // Baseline overhead from initial turn (system prompt + system tools + skill index + user rules + MCP)
@@ -283,6 +284,6 @@ export function analyzeConversationContext(brainDir, cid, settings) {
     usedFullTranscript: targetPath === fullPath,
   };
 
-  analysisCache.set(cid, { mtimeMs: stat.mtimeMs, size: stat.size, result });
+  analysisCache.set(cid, { mtimeMs: stat.mtimeMs, size: stat.size, liveCtxSig, result });
   return result;
 }

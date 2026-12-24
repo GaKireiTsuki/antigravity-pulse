@@ -222,6 +222,7 @@ function fmtResetCountdown(w) {
 }
 
 function quotaSourceTag(src) {
+  if (src === "live_cli") return "官方实时";
   if (src === "bonus_reset") return "额外重置";
   if (src === "calibrated") return "已校准";
   if (src === "anchor") return "锚点反推";
@@ -308,7 +309,7 @@ const state = {
   sliderState: new Map(), // containerKey -> { x, w }
 };
 
-const app = new App({ name: "Antigravity Pulse", version: "1.0.0" }, {});
+const app = new App({ name: "Antigravity Pulse", version: "1.1.0" }, {});
 
 // ---------------- Toast & Tooltip ----------------
 
@@ -388,6 +389,7 @@ async function fetchSnapshot(force = false, animate = false) {
       model: state.modelFilter,
       conversationId: state.selectedCid || undefined,
       sinceRevision: force ? undefined : state.revision || undefined,
+      forceLive: force || undefined,
     });
     if (!data) return;
     if (data.unchanged) {
@@ -1344,7 +1346,7 @@ function renderOverviewTab(snap) {
             <div class="pool-panel-title">
               <span class="model-dot" style="background:${poolData.color};width:9px;height:9px"></span>
               <span>${esc(poolData.name)}</span>
-              <span class="badge neutral">${quotaSourceTag(focusSource)}</span>
+              <span class="badge ${focusSource === "live_cli" ? "ok" : "neutral"}">${quotaSourceTag(focusSource)}</span>
               ${extraBadge}
             </div>
             <span class="badge ${tone} num">${focusExcUsd > 0 ? "超参考" : `${scopeLabel} ${focusRemPct}%`}</span>
@@ -1394,8 +1396,13 @@ function renderOverviewTab(snap) {
         })()
       : "";
 
+    const lm = snap.liveMeta || {};
+    const liveNote = lm.liveUsageActive
+      ? `已通过 agy usage 自动实时同步官方双池配额（更新于 ${fmtTime(lm.lastUsageSyncAt)}）`
+      : `点击右上角「校准」可随时同步 View Usage 或补录额外重置`;
+
     const calNote = `<div style="margin-top:9px;font-size:11.5px;color:var(--fg-muted)">
-      Gemini 池（5h ≈ ${fmtCost(cal.gemini5hCapUsd, s, 0)} · 周限 ≈ ${fmtCost(cal.gemini7dCapUsd, s, 0)}）与 Claude &amp; GPT 池（5h ≈ ${fmtCost(cal.claude5hCapUsd, s, 0)} · 周限 ≈ ${fmtCost(cal.claude7dCapUsd, s, 0)}）独立核算${cal?.totalAnchors > 0 ? ` · 已融合 ${cal.totalAnchors} 条日志官方锚点` : ""}${extraSummary}；点击右上角「校准」可随时同步 View Usage 或补录额外重置。
+      Gemini 池（5h ≈ ${fmtCost(cal.gemini5hCapUsd, s, 0)} · 周限 ≈ ${fmtCost(cal.gemini7dCapUsd, s, 0)}）与 Claude &amp; GPT 池（5h ≈ ${fmtCost(cal.claude5hCapUsd, s, 0)} · 周限 ≈ ${fmtCost(cal.claude7dCapUsd, s, 0)}）独立核算${cal?.totalAnchors > 0 ? ` · 已融合 ${cal.totalAnchors} 条日志官方锚点` : ""}${extraSummary}；${liveNote}。
     </div>`;
 
     subQuotaCard = `
@@ -1506,11 +1513,26 @@ function renderOverviewTab(snap) {
     })
     .join("");
 
+  const lmDist = snap.liveMeta || {};
+  const availTip =
+    lmDist.availableModels?.length
+      ? esc(
+          `<strong>当前账号可用推理模型 (${lmDist.availableReasoningModels} 个 · 共 ${lmDist.availableVariants} 个档位)</strong><br/>` +
+            lmDist.availableModels
+              .map((am) => `${am.label}${am.efforts?.length ? ` (${am.efforts.join("/")})` : ""}`)
+              .join("<br/>") +
+            (lmDist.availableOrchestrators ? `<br/><span style="color:var(--fg-muted)">另含 ${lmDist.availableOrchestrators} 个 Orchestrator 组合模式</span>` : "")
+        )
+      : "";
+  const distSubText = lmDist.availableReasoningModels
+    ? `已用 ${models.length} / 当前可用 ${lmDist.availableReasoningModels} 个模型`
+    : `${models.length} 个模型`;
+
   const donutCard = `
     <div class="card">
       <div class="card-head">
         <div class="card-title">用量分布</div>
-        <div class="card-sub">${models.length} 个模型</div>
+        <div class="card-sub" ${availTip ? `data-tip="${availTip}" style="cursor:help"` : ""}>${distSubText}</div>
       </div>
       <div class="dist-layout">
         <div class="donuts-row">
@@ -1872,22 +1894,83 @@ function renderPricingTab(snap) {
   const s = snap.settings;
   const sub = s.subscription || {};
   const catalog = snap.pricingCatalog || [];
+  const lm = snap.liveMeta || {};
+  const srcs = lm.sources || {};
+
+  const renderSyncPill = (title, srcObj, detailText) => {
+    const ok = srcObj?.ok === true;
+    const dotCls = ok ? "ok" : srcObj ? "warn" : "muted";
+    const tip = srcObj
+      ? esc(ok ? `${title} · 已同步 (${fmtTime(srcObj.at)})` : `${title} · 离线/降级使用内置兜底 (${srcObj.error || "不可达"})`)
+      : esc(`${title} · 等待同步`);
+    return `<span class="sync-pill" data-tip="${tip}"><i class="dot ${dotCls}"></i><strong>${esc(title)}</strong><span>${esc(detailText)}</span></span>`;
+  };
+
+  const syncStatusCard = `
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">
+          ${icon("refresh", "sm muted")}
+          <span>模型数量与官方计费自动同步</span>
+          <span class="badge ${lm.autoLiveSync ? "ok" : "neutral"}">${lm.autoLiveSync ? "自动同步已开启" : "仅手动同步"}</span>
+        </div>
+        <div class="filter-group">
+          <span class="filter-meta num">${lm.lastCatalogSyncAt ? `官价同步于 ${fmtTimeShort(lm.lastCatalogSyncAt)}` : "等待首次同步"}</span>
+          <button class="btn solid sm" data-action="sync-live">${icon("refresh", "sm")}<span>立即同步最新模型与定价</span></button>
+        </div>
+      </div>
+      <div class="sync-sources">
+        ${renderSyncPill(
+          "agy models",
+          srcs.agyModels,
+          lm.availableReasoningModels ? `${lm.availableReasoningModels} 模型 · ${lm.availableVariants} 档位` : "读取中"
+        )}
+        ${renderSyncPill(
+          "agy usage",
+          srcs.agyUsage,
+          lm.liveUsageActive ? `双池实时 (${fmtTime(lm.lastUsageSyncAt)})` : "未连接"
+        )}
+        ${renderSyncPill(
+          "ai.google.dev",
+          srcs.googlePricing,
+          srcs.googlePricing?.ok ? `${srcs.googlePricing.count} 个 Gemini 官价` : "内置兜底"
+        )}
+        ${renderSyncPill(
+          "platform.claude.com",
+          srcs.claudePricing,
+          srcs.claudePricing?.ok ? `${srcs.claudePricing.count} 个 Claude 官价` : "内置兜底"
+        )}
+        ${renderSyncPill(
+          "antigravity.google",
+          srcs.antigravityModels,
+          srcs.antigravityModels?.ok ? `${srcs.antigravityModels.count} 个官方目录模型` : "内置兜底"
+        )}
+      </div>
+    </div>
+  `;
 
   const rows = catalog
     .map((m) => {
-      const phaseNote = m.phases?.length
-        ? `<span class="badge info" style="margin-left:6px">含定时调价</span>`
-        : m.isCustom
-          ? `<span class="badge warn" style="margin-left:6px">已自定义</span>`
-          : "";
+      const availTag = m.availableInAccount
+        ? `<span class="badge ok" style="margin-left:5px">当前可用</span>`
+        : "";
+      const srcTag = m.isCustom
+        ? `<span class="badge warn" style="margin-left:5px">已自定义</span>`
+        : m.phases?.length
+          ? `<span class="badge info" style="margin-left:5px" data-tip="${esc(m.isLiveSynced ? `历史分段价 + 现价同步自 ${m.priceSource}` : "内置时间分段定价")}">含定时调价</span>`
+          : m.isLiveSynced
+            ? `<span class="badge bonus" style="margin-left:5px" data-tip="${esc(`自动同步自 ${m.priceSource}`)}">官方同步</span>`
+            : "";
+      const ctxStr = m.contextLimit >= 1_000_000 ? `${(m.contextLimit / 1_000_000).toFixed(0)}M` : `${Math.round(m.contextLimit / 1000)}K`;
       return `
         <tr data-model-price-row="${esc(m.key)}">
           <td>
             <span class="model-dot" style="background:${m.color};margin-right:6px"></span>
             <strong>${esc(m.label)}</strong>
-            ${phaseNote}
+            ${availTag}${srcTag}
           </td>
           <td style="color:var(--fg-muted)">${esc(m.family)}</td>
+          <td class="r num" style="color:var(--fg-muted)">${ctxStr}</td>
           <td class="r"><input class="num-input num" type="number" step="0.01" data-field="input" value="${m.input}" /></td>
           <td class="r"><input class="num-input num" type="number" step="0.005" data-field="cache" value="${m.cache}" /></td>
           <td class="r"><input class="num-input num" type="number" step="0.01" data-field="output" value="${m.output}" /></td>
@@ -1914,12 +1997,17 @@ function renderPricingTab(snap) {
   const pctVal = (v) => (Number.isFinite(v) ? Math.round(v) : "");
 
   return `
+    ${syncStatusCard}
+
     <div class="card">
       <div class="card-head">
-        <div class="card-title">同步官方 View Usage 双池校准（可选）</div>
+        <div class="card-title">
+          <span>双池配额校准与额外重置</span>
+          ${lm.liveUsageActive ? `<span class="badge ok">已自动实时同步 agy usage</span>` : `<span class="badge neutral">可选手动校准</span>`}
+        </div>
         <div class="filter-group">
-          <button class="btn sm" data-action="clear-anchors">清除校准</button>
-          <button class="btn solid sm" data-action="save-anchors">保存校准并反推</button>
+          <button class="btn sm" data-action="clear-anchors">清除手动锚点</button>
+          <button class="btn solid sm" data-action="save-anchors">保存手动校准</button>
         </div>
       </div>
       <div class="cal-grid">
@@ -2047,9 +2135,9 @@ function renderPricingTab(snap) {
 
     <div class="card">
       <div class="card-head">
-        <div class="card-title">模型参考单价（美元 / 百万 Tokens）</div>
+        <div class="card-title">模型参考单价（美元 / 百万 Tokens · 共 ${catalog.length} 个目录模型）</div>
         <div class="filter-group">
-          <button class="btn sm" data-action="reset-pricing">恢复默认</button>
+          <button class="btn sm" data-action="reset-pricing">恢复官方价</button>
           <button class="btn solid sm" data-action="save-sub-pricing">保存单价</button>
         </div>
       </div>
@@ -2059,6 +2147,7 @@ function renderPricingTab(snap) {
             <tr>
               <th>模型</th>
               <th>系列</th>
+              <th class="r">上下文</th>
               <th class="r">输入 ($/1M)</th>
               <th class="r">缓存读 ($/1M)</th>
               <th class="r">输出 ($/1M)</th>
@@ -2068,7 +2157,7 @@ function renderPricingTab(snap) {
         </table>
       </div>
       <div class="note-box">
-        内置时间分段定价：Gemini 4 Carbon / Argon 在 2026-12-01 前按推广价 ($2 / $0.10 / $10)，之后按正式价 ($4 / $0.20 / $20)。
+        定价优先级：用户手动自定义 &gt; 官方实时同步（ai.google.dev / platform.claude.com / antigravity.google）&gt; 内置历史分段兜底；Gemini Carbon / Argon 保留 2026-12-01 前推广价（$2/$0.10/$10）以保证历史账单准确。
       </div>
     </div>
   `;
@@ -2107,6 +2196,13 @@ function renderSettingsTab(snap) {
             <option value="5000" ${s.pollIntervalMs === 5000 ? "selected" : ""}>5 秒（均衡）</option>
             <option value="15000" ${s.pollIntervalMs === 15000 ? "selected" : ""}>15 秒（低频）</option>
             <option value="0" ${s.pollIntervalMs === 0 ? "selected" : ""}>关闭自动刷新</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>官方模型与定价自动同步</label>
+          <select class="select-pill" id="cfg-auto-live-sync">
+            <option value="true" ${s.autoLiveSync !== false ? "selected" : ""}>自动同步（官价 6h / 配额 60s）</option>
+            <option value="false" ${s.autoLiveSync === false ? "selected" : ""}>仅使用本地 CLI 与内置单价</option>
           </select>
         </div>
         <div class="field">
@@ -2522,7 +2618,34 @@ function initEvents() {
       render({ animate: true });
     } else if (action === "refresh") {
       await fetchSnapshot(true, false);
-      showToast("已刷新最新数据");
+      showToast("已刷新最新用量与官方实时配额");
+    } else if (action === "sync-live") {
+      el.classList.add("is-spinning");
+      el.disabled = true;
+      showToast("正在同步最新模型列表、官价与实时配额...");
+      try {
+        const res = await callTool("pulse_sync_live", {
+          forceCatalog: true,
+          forceModels: true,
+          forceUsage: true,
+          range: state.range,
+          model: state.modelFilter,
+        });
+        if (res?.snapshot) {
+          state.snapshot = res.snapshot;
+          state.revision = res.snapshot.revision;
+          render({ animate: false });
+          const lm = res.snapshot.liveMeta || {};
+          showToast(
+            `同步完成：${lm.availableReasoningModels ?? "-"} 个可用模型 · ${res.snapshot.pricingCatalog?.length ?? 0} 条计费目录`
+          );
+        }
+      } catch (err) {
+        showToast(`同步失败: ${err?.message || err}`);
+      } finally {
+        el.classList.remove("is-spinning");
+        el.disabled = false;
+      }
     } else if (action === "toggle-live") {
       state.liveEnabled = !state.liveEnabled;
       restartPollTimer();
@@ -2687,6 +2810,7 @@ function initEvents() {
         unitFormat: document.getElementById("cfg-unit")?.value || "zh",
         currency: document.getElementById("cfg-currency")?.value || "dual",
         pollIntervalMs: Number(document.getElementById("cfg-poll")?.value ?? 2500),
+        autoLiveSync: document.getElementById("cfg-auto-live-sync")?.value !== "false",
         budgets: {
           gemini5hUsd: Number(document.getElementById("b-g5")?.value) || 135,
           gemini7dUsd: Number(document.getElementById("b-g7")?.value) || 580,

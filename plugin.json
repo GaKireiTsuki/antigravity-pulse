@@ -1,8 +1,8 @@
 {
   "name": "antigravity-pulse",
   "displayName": "Antigravity Pulse",
-  "version": "1.0.0",
-  "description": "原生 Antigravity 实时可视化监控插件：融合右侧上下文拆解与滚动额度面板、左侧全屏用量热力图、模型健康时间线、Token/费用分布环形图与订阅回本追踪。",
+  "version": "1.1.0",
+  "description": "原生 Antigravity 实时可视化监控插件：自动同步最新可用模型、官方 API 定价与 agy usage 双池实时配额，融合上下文拆解、53周热力图、模型健康时间线与订阅回本追踪。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "GaKireiTsuki",

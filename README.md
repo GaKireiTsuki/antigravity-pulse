@@ -73,11 +73,12 @@ npm test           # 运行增量解析、分段计价、异常检测与上下�
 npm run validate   # 使用 agy plugin validate --strict 校验插件规范
 ```
 
-## 数据口径说明
+## 数据口径与自动同步说明
 
-- 所有统计均 100% 本地只读解析 `~/.gemini/antigravity/brain/` 下的 `transcript.jsonl` / `transcript_full.jsonl` 及 `conversation_summaries.db`，不上传任何数据、不修改客户端安装文件。
+- **本地用量统计**：100% 本地只读解析 `~/.gemini/antigravity/brain/` 下的 `transcript.jsonl` / `transcript_full.jsonl` 及 `conversation_summaries.db`，不上传任何用户对话或用量数据，不修改客户端安装文件。
+- **官方实时模型与配额同步**：自动调用官方 `agy models` 与 `agy usage --json` CLI，实时获取当前账号可用模型数量/档位以及 Gemini / Claude & GPT 双池真实剩余比例与精确重置时间（离线时无缝降级到本地日志锚点与手动校准）。
+- **官方 API 计费自动同步**：后台每 6 小时自动拉取官方定价文档（`ai.google.dev`、`platform.claude.com`、`antigravity.google/docs/models.md`，并附 `models.dev` 兜底）缓存至 `${PLUGIN_DATA}/live-catalog.json`，新发布的模型与调价自动生效，同时保留历史时间分段价（如 2026-12-01 前的推广价）与用户自定义单价优先权。可在「设置」关闭远程拉取或随时一键手动同步。
 - 速度（`tok/s`）与耗时由安装后的官方 Hooks 自动采集，历史旧对话不包含该指标。
-- 5h / 7 天滚动进度条基于本地实际消耗相对自定义参考预算，而非服务端私有配额接口。
 
 ## License
 
