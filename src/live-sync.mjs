@@ -18,6 +18,8 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for official pricing & doc
 const CLI_MODELS_TTL_MS = 30 * 60 * 1000; // 30 minutes for `agy models`
 const CLI_USAGE_TTL_MS = 60 * 1000; // 60 seconds for `agy usage --json`
 const FETCH_TIMEOUT_MS = 9000;
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 function stripAnsiAndProgress(raw) {
   return String(raw || "")
@@ -461,6 +463,7 @@ export class LiveSyncManager {
       cliModels: null, // parsed `agy models`
       liveUsage: null, // parsed `agy usage --json`
       liveDetectedResets: [], // auto-detected bonus resets when `agy usage` remaining jumps up mid-window
+      liveCapHistory: [], // persisted live CLI capacity samples across window resets & tier changes
       sources: {}, // { agyModels, agyUsage, googlePricing, claudePricing, antigravityModels, modelsDev }
     };
 
@@ -482,6 +485,7 @@ export class LiveSyncManager {
           contextLimits: parsed.contextLimits || {},
           docsModels: Array.isArray(parsed.docsModels) ? parsed.docsModels : [],
           liveDetectedResets: Array.isArray(parsed.liveDetectedResets) ? parsed.liveDetectedResets : [],
+          liveCapHistory: Array.isArray(parsed.liveCapHistory) ? parsed.liveCapHistory : [],
           sources: parsed.sources || {},
         };
       }
@@ -579,6 +583,61 @@ export class LiveSyncManager {
     return this._inFlightUsage;
   }
 
+  recordLiveCapObservation({ pool, kind, resetAtMs, observedAtMs, usedFrac, costUsd, capUsd }) {
+    if (!pool || !kind || !Number.isFinite(resetAtMs) || !Number.isFinite(capUsd) || capUsd <= 0) {
+      return false;
+    }
+    const minFrac = kind === "5h" ? 0.04 : 0.025;
+    const minCost = pool === "claude" ? (kind === "5h" ? 0.5 : 1.0) : kind === "5h" ? 2.0 : 5.0;
+    if (!Number.isFinite(usedFrac) || usedFrac < minFrac || !Number.isFinite(costUsd) || costUsd < minCost) {
+      return false;
+    }
+    if (!Array.isArray(this.state.liveCapHistory)) {
+      this.state.liveCapHistory = [];
+    }
+    const winKey = Math.round(resetAtMs / 60000);
+    const existing = this.state.liveCapHistory.find(
+      (e) => e.pool === pool && e.kind === kind && Math.round(e.resetAtMs / 60000) === winKey
+    );
+    const roundedCap = Number(capUsd.toFixed(2));
+    const roundedFrac = Number(usedFrac.toFixed(4));
+    const roundedCost = Number(costUsd.toFixed(2));
+    let dirty = false;
+
+    if (existing) {
+      // Only update when we have meaningfully more usage in the same window or cap shifted >= 2%
+      const fracGrew = roundedFrac >= existing.usedFrac + 0.015;
+      const capChanged = Math.abs(roundedCap - existing.capUsd) / Math.max(1, existing.capUsd) >= 0.02;
+      if (roundedFrac >= existing.usedFrac && (fracGrew || capChanged)) {
+        existing.observedAtMs = observedAtMs || Date.now();
+        existing.usedFrac = roundedFrac;
+        existing.costUsd = roundedCost;
+        existing.capUsd = roundedCap;
+        dirty = true;
+      }
+    } else {
+      this.state.liveCapHistory.push({
+        pool,
+        kind,
+        resetAtMs,
+        observedAtMs: observedAtMs || Date.now(),
+        usedFrac: roundedFrac,
+        costUsd: roundedCost,
+        capUsd: roundedCap,
+      });
+      this.state.liveCapHistory.sort((a, b) => a.observedAtMs - b.observedAtMs);
+      if (this.state.liveCapHistory.length > 40) {
+        this.state.liveCapHistory = this.state.liveCapHistory.slice(-40);
+      }
+      dirty = true;
+    }
+
+    if (dirty) {
+      this._persistCache();
+    }
+    return dirty;
+  }
+
   _detectLiveUsageBonusJump(prevUsage, nextUsage) {
     if (!prevUsage?.groups || !nextUsage?.groups) return;
     const nowMs = nextUsage.fetchedAtMs || Date.now();
@@ -590,21 +649,31 @@ export class LiveSyncManager {
         const pb = pg[winKey];
         const nb = ng[winKey];
         if (!pb || !nb) continue;
-        // If remaining fraction jumped upward by >=12% BEFORE the previous reset_time, official extra reset occurred!
+        // If remaining fraction jumped upward by >=12% BEFORE the previous reset_time, official extra reset or tier upgrade occurred!
         if (
           pb.resetAtMs &&
           nowMs < pb.resetAtMs - 5 * 60000 &&
           nb.remainingFraction - pb.remainingFraction >= 0.12
         ) {
+          const winMs = winKey === "win7d" ? SEVEN_DAYS_MS : FIVE_HOURS_MS;
+          const shiftedWindow = Boolean(nb.resetAtMs && Math.abs(nb.resetAtMs - pb.resetAtMs) > 10 * 60000);
+          let exactAtMs = nowMs;
+          if (shiftedWindow && nb.resetAtMs) {
+            const inferredStart = nb.resetAtMs - winMs;
+            if (inferredStart <= nowMs && inferredStart >= nowMs - winMs) {
+              exactAtMs = inferredStart;
+            }
+          }
           const already = this.state.liveDetectedResets.some(
-            (r) => r.pool === pool && Math.abs(r.atMs - nowMs) < 35 * 60000
+            (r) => r.pool === pool && Math.abs(r.atMs - exactAtMs) < 35 * 60000
           );
           if (!already) {
             this.state.liveDetectedResets.push({
-              id: `auto-livejump-${pool}-${nowMs}`,
+              id: `auto-livejump-${pool}-${exactAtMs}`,
               pool,
               scope: winKey === "win7d" ? "both" : "5h",
-              atMs: nowMs,
+              atMs: exactAtMs,
+              shiftedWindow,
               source: "auto",
               manual: false,
               kind: "live_usage_jump",

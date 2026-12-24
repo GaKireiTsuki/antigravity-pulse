@@ -564,3 +564,190 @@ test("caps effective 5h remaining quota & per-model 5h tokens by weekly remainin
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("tier upgrade (5x -> 20x) immediately reflects live CLI 4x capacity, ignores stale anchors, and survives next reset", () => {
+  const { tmp, agyDir, dataDir } = makeTempEnv();
+  try {
+    const cid = "77777777-7777-7777-7777-777777777777";
+    const now = Date.now();
+    // 25 days ago on old 5x plan: spent $120 in 5h (20% left -> cap $150), $540 in 7d (10% left -> cap $600)
+    const oldWinEnd = now - 25 * 86400000;
+    const old5hReset = oldWinEnd - 2 * 86400000;
+    // Today on new 20x plan: window started 25 minutes ago, polling detected jump 4 minutes late
+    const newWinStart = now - 25 * 60000;
+    const obs = now - 20_000;
+
+    writeTranscript(agyDir, cid, [
+      // Old 5x tier steps & hints
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 40_000_000, // $120
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(old5hReset - 2 * 3600000).toISOString(),
+      },
+      {
+        step_index: 2,
+        type: "SYSTEM_MESSAGE",
+        content: `[quota] model gemini-4-neon-xhigh is low on quota (20% remaining, resets at ${new Date(old5hReset).toISOString()})`,
+        created_at: new Date(old5hReset - 30 * 60000).toISOString(),
+      },
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 140_000_000, // +$420 => $540 total in old 7d
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(oldWinEnd - 26 * 3600000).toISOString(),
+      },
+      {
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        content: `[quota] model gemini-4-neon-xhigh is low on quota (10% remaining, resets at ${new Date(oldWinEnd).toISOString()})`,
+        created_at: new Date(oldWinEnd - 24 * 3600000).toISOString(),
+      },
+      // Old Claude 5x step: $15 (at $5/M effective input = 3M tokens)
+      {
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "claude-opus-5-5-high",
+        input_tokens: 3_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(oldWinEnd - 3 * 86400000).toISOString(),
+      },
+      // New 20x tier steps: $12 in first 3 min (before polling jump!), + $100 after => $112 total
+      {
+        step_index: 6,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 4_000_000, // $12
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(newWinStart + 2 * 60000).toISOString(),
+      },
+      {
+        step_index: 7,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 33_333_333, // $100
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(newWinStart + 15 * 60000).toISOString(),
+      },
+    ]);
+
+    const store = new PulseStore({
+      antigravityDir: agyDir,
+      dataDir,
+      enableLiveSync: false,
+      initialLiveState: {
+        lastUsageSyncAt: obs,
+        liveDetectedResets: [
+          {
+            id: "auto-livejump-gemini-lag",
+            pool: "gemini",
+            scope: "both",
+            atMs: newWinStart + 4 * 60000, // polling detected 4 min after real window start
+            source: "auto",
+            manual: false,
+            kind: "live_usage_jump",
+            reason: "官方实时配额在重置前由 0.2% 回升至 99.3%",
+          },
+        ],
+        liveUsage: {
+          fetchedAtMs: obs,
+          groups: {
+            gemini: {
+              pool: "gemini",
+              members: ["Gemini Neon"],
+              // $112 spent: 19.65% of 5h (~$570), 5.33% of 7d (~$2,100)
+              win5h: { remainingFraction: 0.8035, remainingPct: 80.4, resetAtMs: newWinStart + 5 * 3600000 },
+              win7d: { remainingFraction: 0.9467, remainingPct: 94.7, resetAtMs: newWinStart + 7 * 86400000 },
+            },
+            claude: {
+              pool: "claude",
+              members: ["Claude Opus 5.5"],
+              win5h: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+              win7d: { remainingFraction: 1, remainingPct: 100, resetAtMs: newWinStart + 4 * 86400000 },
+            },
+          },
+        },
+      },
+    });
+    // Save stale 25-day-old manual anchors from old 5x plan ($600 Gemini, $30 Claude)
+    store.saveSettings({
+      quotaAnchors: {
+        gemini7d: { remainingPct: 50, resetsAtMs: oldWinEnd, observedAtMs: oldWinEnd - 2 * 86400000 },
+        claude7d: { remainingPct: 50, resetsAtMs: oldWinEnd, observedAtMs: oldWinEnd - 2 * 86400000 },
+      },
+    });
+
+    const snap = store.getOverviewSnapshot({ range: "all" });
+    const g5 = snap.quotaPools.gemini.win5h;
+    const g7 = snap.quotaPools.gemini.win7d;
+    const c7 = snap.quotaPools.claude.win7d;
+
+    // Polling-lag live_usage_jump must NOT chop off the $12 spent in the first 4 minutes!
+    assert.equal(g7.costUsd, 112);
+    assert.equal(g5.costUsd, 112);
+    // Live 20x capacities must NOT be vetoed by old 5x $150/$600 medians or stale anchors!
+    assert.equal(g5.capSource, "live_cli");
+    assert.equal(g7.capSource, "live_cli");
+    assert.ok(g5.budgetUsd >= 550 && g5.budgetUsd <= 590, `expected 5h ~570, got ${g5.budgetUsd}`);
+    assert.ok(g7.budgetUsd >= 2050 && g7.budgetUsd <= 2150, `expected 7d ~2100, got ${g7.budgetUsd}`);
+    // Claude idle pool should scale transparently via peer tier shift (~3.5x) rather than staying at stale 5x $30
+    assert.equal(c7.source, "tier_scaled");
+    assert.ok(c7.budgetUsd >= 90 && c7.budgetUsd <= 130, `expected claude 7d ~105, got ${c7.budgetUsd}`);
+
+    // Now simulate next week fresh reset (100% remaining, 0 spend) with persisted liveCapHistory
+    store.liveSync.recordLiveCapObservation({
+      pool: "gemini",
+      kind: "5h",
+      resetAtMs: newWinStart + 5 * 3600000,
+      observedAtMs: obs,
+      usedFrac: 0.1965,
+      costUsd: 112,
+      capUsd: 570,
+    });
+    store.liveSync.recordLiveCapObservation({
+      pool: "gemini",
+      kind: "7d",
+      resetAtMs: newWinStart + 7 * 86400000,
+      observedAtMs: obs,
+      usedFrac: 0.0533,
+      costUsd: 112,
+      capUsd: 2100,
+    });
+    store.liveSync.state.liveUsage = {
+      fetchedAtMs: now + 1000,
+      groups: {
+        gemini: {
+          pool: "gemini",
+          members: ["Gemini Neon"],
+          win5h: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+          win7d: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+        },
+        claude: {
+          pool: "claude",
+          members: ["Claude Opus 5.5"],
+          win5h: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+          win7d: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+        },
+      },
+    };
+    const snapAfterReset = store.getOverviewSnapshot({ range: "all" });
+    assert.equal(snapAfterReset.quotaPools.gemini.win7d.budgetUsd, 2100);
+    assert.equal(snapAfterReset.quotaPools.gemini.win5h.budgetUsd, 570);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

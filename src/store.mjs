@@ -99,6 +99,33 @@ function median(nums) {
   return arr.length % 2 === 1 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
 }
 
+/**
+ * Compute median of the most recent consistent quota tier/regime from chronological
+ * `{ tsMs, cap }` observations. If the latest observation jumped by >=1.55x or <=0.65x
+ * relative to older ones (e.g. Ultra 5x -> Ultra 20x upgrade), stops at the tier boundary
+ * so stale pre-upgrade windows never drag down the current tier estimate.
+ */
+function recentRegimeStats(samples, maxRecent = 8) {
+  if (!samples || samples.length === 0) return { cap: null, latestTs: 0, count: 0 };
+  const sorted = [...samples]
+    .filter((s) => Number.isFinite(s?.cap) && s.cap > 0)
+    .sort((a, b) => a.tsMs - b.tsMs);
+  if (sorted.length === 0) return { cap: null, latestTs: 0, count: 0 };
+
+  const latest = sorted[sorted.length - 1];
+  const regime = [latest.cap];
+  for (let i = sorted.length - 2; i >= 0 && regime.length < maxRecent; i--) {
+    const ratio = latest.cap / sorted[i].cap;
+    if (ratio >= 1.55 || ratio <= 0.65) break;
+    regime.push(sorted[i].cap);
+  }
+  return {
+    cap: median(regime),
+    latestTs: latest.tsMs,
+    count: regime.length,
+  };
+}
+
 function roundNiceUsd(val) {
   if (!Number.isFinite(val) || val <= 0) return 0;
   if (val < 10) return Math.max(1, Math.round(val));
@@ -781,10 +808,20 @@ export class PulseStore {
     const liveCatalog = this.getLiveCatalog();
     const liveUsage = liveCatalog?.liveUsage || null;
     const liveDetectedResets = Array.isArray(liveCatalog?.liveDetectedResets) ? liveCatalog.liveDetectedResets : [];
+    const liveCapHistory = Array.isArray(liveCatalog?.liveCapHistory) ? liveCatalog.liveCapHistory : [];
     const savedAnchors = this.settings.quotaAnchors || {};
     const savedBonusResets = Array.isArray(this.settings.bonusResets) ? this.settings.bonusResets : [];
 
-    const inferForPool = (pool) => {
+    // Helper: advance winStart only for true intra-window bonus resets, NOT polling lag on live_usage_jump
+    const clampWinStartByReset = (rawWinStart, resetEv, endTs) => {
+      if (!resetEv || resetEv.atMs <= rawWinStart || resetEv.atMs > endTs) return rawWinStart;
+      if (resetEv.kind === "live_usage_jump" && resetEv.atMs - rawWinStart <= 20 * 60000) {
+        return rawWinStart;
+      }
+      return resetEv.atMs;
+    };
+
+    const inferForPool = (pool, peerContext = {}) => {
       const poolSteps = byPoolSteps[pool];
       const poolHints = hints.filter((h) => h.pool === pool);
       const hints5h = poolHints.filter((h) => h.kind === "5h");
@@ -793,19 +830,32 @@ export class PulseStore {
       const manual5hAnchor = savedAnchors[`${pool}5h`] || null;
       const manual7dAnchor = savedAnchors[`${pool}7d`] || null;
 
-      // 1. Collect 5h capacity samples from official [quota] log notices & manual View Usage calibration
-      const samples5h = [];
-      const seen5h = new Set();
+      // Live official CLI quota buckets (`agy usage --json`)
+      const liveGroup = liveUsage?.groups?.[pool] || null;
+      const live5h = liveGroup?.win5h || null;
+      const live7d = liveGroup?.win7d || null;
+      const liveFetchedAt = liveUsage?.fetchedAtMs || 0;
+
+      // 1. Collect 5h capacity samples per distinct window (deepest usage point per window, chronologically ordered)
+      const best5hByWin = new Map();
       for (const h of hints5h) {
-        const dedupKey = `${Math.round(h.resetsAtMs / 60000)}:${h.remainingPct}`;
-        if (seen5h.has(dedupKey)) continue;
-        seen5h.add(dedupKey);
         const usedPct = 100 - h.remainingPct;
         if (usedPct < 15) continue;
-        const agg = sumPoolBetween(pool, h.resetsAtMs - FIVE_HOURS_MS, h.tsMs);
-        if (agg.cost >= 0.5) samples5h.push(agg.cost / (usedPct / 100));
+        const winKey = Math.round(h.resetsAtMs / 120000);
+        const prev = best5hByWin.get(winKey);
+        if (!prev || usedPct > prev.usedPct || (usedPct === prev.usedPct && h.tsMs > prev.tsMs)) {
+          best5hByWin.set(winKey, { h, usedPct });
+        }
       }
-      const med5h = median(samples5h);
+      const samples5h = [];
+      for (const { h, usedPct } of best5hByWin.values()) {
+        const agg = sumPoolBetween(pool, h.resetsAtMs - FIVE_HOURS_MS, h.tsMs);
+        if (agg.cost >= 0.5) {
+          samples5h.push({ tsMs: h.tsMs, cap: agg.cost / (usedPct / 100) });
+        }
+      }
+      const regime5h = recentRegimeStats(samples5h);
+      const med5h = regime5h.cap;
 
       // 1b. Automatically detect official extra/bonus resets + merge user-recorded manual resets
       const detectedResets = [];
@@ -971,13 +1021,24 @@ export class PulseStore {
         }
       }
 
-      // Merge live CLI auto-detected bonus resets (when `agy usage` remaining jumps up mid-window)
+      // Merge live CLI auto-detected bonus resets (snap polling-lag timestamp to exact live window start when aligned)
       for (const lr of liveDetectedResets) {
         if (!lr || lr.pool !== pool || !Number.isFinite(lr.atMs)) continue;
-        const wiped5h = sumPoolBetween(pool, lr.atMs - FIVE_HOURS_MS, lr.atMs - 1).cost;
-        const wiped7d = sumPoolBetween(pool, lr.atMs - SEVEN_DAYS_MS, lr.atMs - 1).cost;
+        let resolvedAtMs = lr.atMs;
+        if (lr.kind === "live_usage_jump") {
+          const liveWinStart7d = live7d?.resetAtMs ? live7d.resetAtMs - SEVEN_DAYS_MS : null;
+          const liveWinStart5h = live5h?.resetAtMs ? live5h.resetAtMs - FIVE_HOURS_MS : null;
+          if (liveWinStart7d && resolvedAtMs > liveWinStart7d && resolvedAtMs - liveWinStart7d <= 20 * 60000) {
+            resolvedAtMs = liveWinStart7d;
+          } else if (liveWinStart5h && resolvedAtMs > liveWinStart5h && resolvedAtMs - liveWinStart5h <= 20 * 60000) {
+            resolvedAtMs = liveWinStart5h;
+          }
+        }
+        const wiped5h = sumPoolBetween(pool, resolvedAtMs - FIVE_HOURS_MS, resolvedAtMs - 1).cost;
+        const wiped7d = sumPoolBetween(pool, resolvedAtMs - SEVEN_DAYS_MS, resolvedAtMs - 1).cost;
         pushReset({
           ...lr,
+          atMs: resolvedAtMs,
           wiped5hUsd: Number(wiped5h.toFixed(2)),
           wiped7dUsd: lr.scope === "both" ? Number(wiped7d.toFixed(2)) : 0,
         });
@@ -987,50 +1048,79 @@ export class PulseStore {
       const latestReset5h = [...detectedResets].reverse().find((r) => r.scope === "5h" || r.scope === "both") || null;
       const latestReset7d = [...detectedResets].reverse().find((r) => r.scope === "7d" || r.scope === "both") || null;
 
-      // Live official CLI quota buckets (`agy usage --json`)
-      const liveGroup = liveUsage?.groups?.[pool] || null;
-      const live5h = liveGroup?.win5h || null;
-      const live7d = liveGroup?.win7d || null;
-      const liveFetchedAt = liveUsage?.fetchedAtMs || 0;
-
+      // Live CLI floating-point capacity inference (exact second-level reset_time + float remaining_fraction,
+      // never vetoed by stale pre-upgrade medians so tier upgrades like 5x -> 20x reflect immediately!)
       let liveInferred5h = null;
       let live5hUsedPct = 0;
       if (live5h && Number.isFinite(live5h.remainingFraction) && live5h.resetAtMs && liveFetchedAt > 0) {
         const usedFrac = 1 - live5h.remainingFraction;
         live5hUsedPct = usedFrac * 100;
-        if (usedFrac >= 0.1) {
-          let winStart = live5h.resetAtMs - FIVE_HOURS_MS;
-          if (latestReset5h && latestReset5h.atMs > winStart && latestReset5h.atMs <= liveFetchedAt) {
-            winStart = latestReset5h.atMs;
-          }
+        const minCost5h = pool === "claude" ? 0.5 : 2.0;
+        if (usedFrac >= 0.04) {
+          const winStart = clampWinStartByReset(live5h.resetAtMs - FIVE_HOURS_MS, latestReset5h, liveFetchedAt);
           const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
-          if (agg.cost >= 0.5) {
+          if (agg.cost >= minCost5h) {
             const candidate = agg.cost / usedFrac;
-            if (!med5h || candidate <= med5h * 2.2) {
+            if (Number.isFinite(candidate) && candidate >= 1 && candidate <= 100000) {
               liveInferred5h = candidate;
+              if (this.enableLiveSync) {
+                this.liveSync.recordLiveCapObservation({
+                  pool,
+                  kind: "5h",
+                  resetAtMs: live5h.resetAtMs,
+                  observedAtMs: liveFetchedAt,
+                  usedFrac,
+                  costUsd: agg.cost,
+                  capUsd: candidate,
+                });
+              }
             }
           }
         }
       }
 
       let liveInferred7d = null;
+      let live7dUsedPct = 0;
       if (live7d && Number.isFinite(live7d.remainingFraction) && live7d.resetAtMs && liveFetchedAt > 0) {
         const usedFrac = 1 - live7d.remainingFraction;
-        if (usedFrac >= 0.1) {
-          let winStart = live7d.resetAtMs - SEVEN_DAYS_MS;
-          if (latestReset7d && latestReset7d.atMs > winStart && latestReset7d.atMs <= liveFetchedAt) {
-            winStart = latestReset7d.atMs;
-          }
+        live7dUsedPct = usedFrac * 100;
+        const minCost7d = pool === "claude" ? 1.0 : 5.0;
+        if (usedFrac >= 0.025) {
+          const winStart = clampWinStartByReset(live7d.resetAtMs - SEVEN_DAYS_MS, latestReset7d, liveFetchedAt);
           const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
-          if (agg.cost >= 1) {
+          if (agg.cost >= minCost7d) {
             const candidate = agg.cost / usedFrac;
-            const expected7dMax = (med5h || (pool === "claude" ? 15 : 150)) * (pool === "claude" ? 6 : 8);
-            if (candidate <= expected7dMax) {
+            if (Number.isFinite(candidate) && candidate >= 2 && candidate <= 500000) {
               liveInferred7d = candidate;
+              if (this.enableLiveSync) {
+                this.liveSync.recordLiveCapObservation({
+                  pool,
+                  kind: "7d",
+                  resetAtMs: live7d.resetAtMs,
+                  observedAtMs: liveFetchedAt,
+                  usedFrac,
+                  costUsd: agg.cost,
+                  capUsd: candidate,
+                });
+              }
             }
           }
         }
       }
+
+      // Persisted live CLI capacity regime (survives cleanly when a 5h or 7d window resets back to 100%)
+      const persistedLive5hStats = recentRegimeStats(
+        liveCapHistory
+          .filter((e) => e.pool === pool && e.kind === "5h")
+          .map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
+      );
+      const persistedLive7dStats = recentRegimeStats(
+        liveCapHistory
+          .filter((e) => e.pool === pool && e.kind === "7d")
+          .map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
+      );
+      const persistedLive5h = persistedLive5hStats.cap;
+      const persistedLive7d = persistedLive7dStats.cap;
 
       // Snap manual 7d anchor's approximate (hour-truncated) start to exact detected reset timestamp if within ±90m
       let effectiveManual7dStart =
@@ -1044,20 +1134,27 @@ export class PulseStore {
         effectiveManual7dReset = latestReset7d.atMs + SEVEN_DAYS_MS;
       }
 
+      const isManual5hStale = Boolean(
+        manual5hAnchor &&
+        Number.isFinite(manual5hAnchor.resetsAtMs) &&
+        nowMs > manual5hAnchor.resetsAtMs + 14 * 86400000
+      );
+      const isManual7dStale = Boolean(
+        manual7dAnchor &&
+        Number.isFinite(manual7dAnchor.resetsAtMs) &&
+        nowMs > manual7dAnchor.resetsAtMs + 14 * 86400000
+      );
+
       let manualInferred5h = null;
       let manual5hUsedPct = 0;
       if (manual5hAnchor && Number.isFinite(manual5hAnchor.resetsAtMs) && Number.isFinite(manual5hAnchor.remainingPct)) {
         manual5hUsedPct = 100 - manual5hAnchor.remainingPct;
         if (manual5hUsedPct >= 5) {
           const obsMs = manual5hAnchor.observedAtMs || nowMs;
-          let winStart = manual5hAnchor.resetsAtMs - FIVE_HOURS_MS;
-          if (latestReset5h && latestReset5h.atMs > winStart && latestReset5h.atMs <= obsMs) {
-            winStart = latestReset5h.atMs;
-          }
+          const winStart = clampWinStartByReset(manual5hAnchor.resetsAtMs - FIVE_HOURS_MS, latestReset5h, obsMs);
           const agg = sumPoolBetween(pool, winStart, obsMs);
           if (agg.cost >= 0.3) {
             const candidate = agg.cost / (manual5hUsedPct / 100);
-            // Protect against silent bonus-refill distortion (if candidate > 2.2x established anchor cap)
             if (!med5h || candidate <= med5h * 2.2) {
               manualInferred5h = candidate;
             }
@@ -1065,31 +1162,34 @@ export class PulseStore {
         }
       }
 
-      // 2. Collect 7d capacity samples from weekly [quota] log notices & manual View Usage calibration
-      const samples7d = [];
-      const seen7d = new Set();
+      // 2. Collect 7d capacity samples per distinct weekly window (chronologically ordered)
+      const best7dByWin = new Map();
       for (const h of hints7d) {
-        const dedupKey = `${Math.round(h.resetsAtMs / 60000)}:${h.remainingPct}`;
-        if (seen7d.has(dedupKey)) continue;
-        seen7d.add(dedupKey);
         const usedPct = 100 - h.remainingPct;
         if (usedPct < 10) continue;
-        let winStart = h.resetsAtMs - SEVEN_DAYS_MS;
-        if (latestReset7d && latestReset7d.atMs > winStart && latestReset7d.atMs <= h.tsMs) {
-          winStart = latestReset7d.atMs;
+        const winKey = Math.round(h.resetsAtMs / 3600000);
+        const prev = best7dByWin.get(winKey);
+        if (!prev || usedPct > prev.usedPct || (usedPct === prev.usedPct && h.tsMs > prev.tsMs)) {
+          best7dByWin.set(winKey, { h, usedPct });
         }
-        const agg = sumPoolBetween(pool, winStart, h.tsMs);
-        if (agg.cost >= 1) samples7d.push(agg.cost / (usedPct / 100));
       }
+      const samples7d = [];
+      for (const { h, usedPct } of best7dByWin.values()) {
+        const winStart = clampWinStartByReset(h.resetsAtMs - SEVEN_DAYS_MS, latestReset7d, h.tsMs);
+        const agg = sumPoolBetween(pool, winStart, h.tsMs);
+        if (agg.cost >= 1) {
+          samples7d.push({ tsMs: h.tsMs, cap: agg.cost / (usedPct / 100) });
+        }
+      }
+      const regime7d = recentRegimeStats(samples7d);
+      const med7d = regime7d.cap;
+
       let manualInferred7d = null;
       if (manual7dAnchor && Number.isFinite(effectiveManual7dStart) && Number.isFinite(manual7dAnchor.remainingPct)) {
         const usedPct = 100 - manual7dAnchor.remainingPct;
         if (usedPct >= 5) {
           const obsMs = manual7dAnchor.observedAtMs || nowMs;
-          let winStart = effectiveManual7dStart;
-          if (latestReset7d && latestReset7d.atMs > winStart && latestReset7d.atMs <= obsMs) {
-            winStart = latestReset7d.atMs;
-          }
+          const winStart = clampWinStartByReset(effectiveManual7dStart, latestReset7d, obsMs);
           const agg = sumPoolBetween(pool, winStart, obsMs);
           if (agg.cost >= 1) {
             const candidate = agg.cost / (usedPct / 100);
@@ -1109,28 +1209,73 @@ export class PulseStore {
       const def7d = pool === "claude" ? DEFAULT_SETTINGS.budgets.claude7dUsd : DEFAULT_SETTINGS.budgets.gemini7dUsd;
       const autoMode = this.settings.subscription?.autoQuota !== false;
       const defaultWeeklyRatio = pool === "claude" ? 2.2 : 4.0;
+      const histWeeklyRatio =
+        med7d && med5h && med5h > 0
+          ? Math.max(1.8, Math.min(6.0, med7d / med5h))
+          : defaultWeeklyRatio;
+
+      // Detect whether live CLI measurements prove a tier regime shift (e.g. Ultra 5x -> Ultra 20x)
+      const effLive5h = liveInferred5h || persistedLive5h;
+      const effLive7d = liveInferred7d || persistedLive7d;
+      const histRef5h = med5h || manualInferred5h || null;
+      const histRef7d = med7d || manualInferred7d || null;
+      const scale5h = effLive5h && histRef5h ? effLive5h / histRef5h : null;
+      const scale7d = effLive7d && histRef7d ? effLive7d / histRef7d : null;
+      const tierShiftRatio =
+        scale7d && (scale7d >= 1.55 || scale7d <= 0.65)
+          ? scale7d
+          : scale5h && (scale5h >= 1.55 || scale5h <= 0.65)
+            ? scale5h
+            : null;
+      const hasLiveTierShift = tierShiftRatio !== null;
+
+      // Check if peer pool proved a tier shift while this pool has not yet produced a live post-shift sample
+      const peerShift = peerContext.peerTierShiftRatio || null;
+      const hasOwnPostShiftLive = Boolean(
+        liveInferred5h ||
+        liveInferred7d ||
+        (persistedLive5hStats.latestTs > (peerContext.peerUpgradeAtMs || 0) && persistedLive5h) ||
+        (persistedLive7dStats.latestTs > (peerContext.peerUpgradeAtMs || 0) && persistedLive7d)
+      );
+      const applyPeerTierScale = Boolean(
+        autoMode &&
+        peerShift &&
+        !hasOwnPostShiftLive &&
+        (live5h || live7d) &&
+        (!live7d || live7d.remainingFraction >= 0.975) &&
+        (!live5h || live5h.remainingFraction >= 0.96)
+      );
 
       // Resolve 5h full pool USD
+      const persisted5hContradictsLive7d = Boolean(
+        liveInferred7d &&
+        persistedLive5h &&
+        (liveInferred7d / histWeeklyRatio / persistedLive5h >= 1.55 ||
+          liveInferred7d / histWeeklyRatio / persistedLive5h <= 0.65)
+      );
       let cap5hUsd = cfg5h;
       let cap5hSource = "manual";
       if (autoMode) {
-        if (liveInferred5h && liveInferred5h >= 2 && (live5hUsedPct >= 20 || !med5h)) {
+        if (liveInferred5h && liveInferred5h >= 1) {
           cap5hUsd = roundNiceUsd(liveInferred5h);
           cap5hSource = "live_cli";
-        } else if (manualInferred5h && manualInferred5h >= 2 && (manual5hUsedPct >= 25 || !med5h)) {
+        } else if (persistedLive5h && persistedLive5h >= 1 && !persisted5hContradictsLive7d) {
+          cap5hUsd = roundNiceUsd(persistedLive5h);
+          cap5hSource = "live_cli";
+        } else if (hasLiveTierShift && effLive7d && effLive7d >= 5) {
+          cap5hUsd = roundNiceUsd(effLive7d / histWeeklyRatio);
+          cap5hSource = "live_cli";
+        } else if (manualInferred5h && !isManual5hStale && manualInferred5h >= 2 && (manual5hUsedPct >= 25 || !med5h)) {
           cap5hUsd = roundNiceUsd(manualInferred5h);
           cap5hSource = "calibrated";
         } else if (med5h && med5h >= 2) {
           cap5hUsd = roundNiceUsd(med5h);
           cap5hSource = "anchor";
-        } else if (liveInferred5h && liveInferred5h >= 2) {
-          cap5hUsd = roundNiceUsd(liveInferred5h);
-          cap5hSource = "live_cli";
         } else if (manualInferred5h && manualInferred5h >= 2) {
           cap5hUsd = roundNiceUsd(manualInferred5h);
-          cap5hSource = "calibrated";
-        } else if (liveInferred7d && liveInferred7d >= 5) {
-          cap5hUsd = roundNiceUsd(liveInferred7d / defaultWeeklyRatio);
+          cap5hSource = isManual5hStale ? "estimated" : "calibrated";
+        } else if (effLive7d && effLive7d >= 5) {
+          cap5hUsd = roundNiceUsd(effLive7d / histWeeklyRatio);
           cap5hSource = "live_cli";
         } else if (peak5h > 0) {
           cap5hUsd = roundNiceUsd(Math.max(def5h, peak5h / 0.78));
@@ -1139,29 +1284,57 @@ export class PulseStore {
           cap5hUsd = def5h;
           cap5hSource = "default";
         }
+        if (applyPeerTierScale) {
+          const clampedScale = Math.max(0.25, Math.min(8, peerShift));
+          cap5hUsd = roundNiceUsd(cap5hUsd * clampedScale);
+          cap5hSource = "tier_scaled";
+        }
       }
 
       // Resolve 7d full pool USD
+      const persisted7dContradictsLive5h = Boolean(
+        liveInferred5h &&
+        persistedLive7d &&
+        ((liveInferred5h * histWeeklyRatio) / persistedLive7d >= 1.55 ||
+          (liveInferred5h * histWeeklyRatio) / persistedLive7d <= 0.65)
+      );
       let cap7dUsd = cfg7d;
       let cap7dSource = "manual";
-      const med7d = median(samples7d);
       if (autoMode) {
         if (liveInferred7d && liveInferred7d >= 5) {
           cap7dUsd = roundNiceUsd(liveInferred7d);
           cap7dSource = "live_cli";
-        } else if (manualInferred7d && manualInferred7d >= 5) {
+        } else if (persistedLive7d && persistedLive7d >= 5 && !persisted7dContradictsLive5h) {
+          cap7dUsd = roundNiceUsd(persistedLive7d);
+          cap7dSource = "live_cli";
+        } else if (hasLiveTierShift && effLive5h && effLive5h >= 2) {
+          cap7dUsd = roundNiceUsd(effLive5h * histWeeklyRatio);
+          cap7dSource = "live_cli";
+        } else if (manualInferred7d && !isManual7dStale && manualInferred7d >= 5) {
           cap7dUsd = roundNiceUsd(manualInferred7d);
           cap7dSource = "calibrated";
         } else if (med7d && med7d >= 5) {
           cap7dUsd = roundNiceUsd(med7d);
           cap7dSource = "anchor";
+        } else if (manualInferred7d && manualInferred7d >= 5) {
+          cap7dUsd = roundNiceUsd(manualInferred7d);
+          cap7dSource = isManual7dStale ? "estimated" : "calibrated";
         } else {
-          const from5h = (med5h || liveInferred5h || manualInferred5h)
-            ? (med5h || liveInferred5h || manualInferred5h) * defaultWeeklyRatio
+          const from5h = (effLive5h || med5h || manualInferred5h)
+            ? (effLive5h || med5h || manualInferred5h) * histWeeklyRatio
             : def7d;
           const fromPeak = peak7d > 0 ? peak7d / 0.78 : 0;
           cap7dUsd = roundNiceUsd(Math.max(from5h, fromPeak, def7d));
-          cap7dSource = (med5h || liveInferred5h || manualInferred5h || peak7d > 0) ? "estimated" : "default";
+          cap7dSource = (effLive5h || med5h || manualInferred5h || peak7d > 0) ? "estimated" : "default";
+        }
+        if (applyPeerTierScale) {
+          const clampedScale = Math.max(0.25, Math.min(8, peerShift));
+          cap7dUsd = roundNiceUsd(cap7dUsd * clampedScale);
+          cap7dSource = "tier_scaled";
+        }
+        // Weekly full pool should never be smaller than 5h full pool
+        if (cap7dUsd < cap5hUsd) {
+          cap7dUsd = roundNiceUsd(cap5hUsd * histWeeklyRatio);
         }
       }
 
@@ -1219,9 +1392,7 @@ export class PulseStore {
           active5hResetAt = rolling.firstTs + FIVE_HOURS_MS;
         }
       }
-      if (latestReset5h && latestReset5h.atMs > active5hStart && latestReset5h.atMs <= nowMs) {
-        active5hStart = latestReset5h.atMs;
-      }
+      active5hStart = clampWinStartByReset(active5hStart, latestReset5h, nowMs);
 
       const cur5h = sumPoolBetween(pool, active5hStart, nowMs);
       let rem5hPct;
@@ -1230,6 +1401,17 @@ export class PulseStore {
         const deltaSinceAnchor = sumPoolBetween(pool, active5hAnchor.tsMs + 1, nowMs).cost;
         const deltaPct = cap5hUsd > 0 ? (deltaSinceAnchor / cap5hUsd) * 100 : 0;
         rem5hPct = Math.max(0, Number((active5hAnchor.remainingPct - deltaPct).toFixed(1)));
+        // Self-consistency guard: if actual window spend significantly exceeds (1-rem)*cap, reconcile cap upward
+        const usedFracLive5h = (100 - rem5hPct) / 100;
+        if (
+          autoMode &&
+          active5hAnchor.origin === "live_cli" &&
+          usedFracLive5h >= 0.025 &&
+          cur5h.cost > cap5hUsd * usedFracLive5h * 1.35
+        ) {
+          cap5hUsd = roundNiceUsd(cur5h.cost / usedFracLive5h);
+          cap5hSource = "live_cli";
+        }
         rem5hUsd = Number(((rem5hPct / 100) * cap5hUsd).toFixed(2));
       } else {
         rem5hUsd = Math.max(0, Number((cap5hUsd - cur5h.cost).toFixed(2)));
@@ -1291,9 +1473,7 @@ export class PulseStore {
           active7dResetAt = rolling7.firstTs + SEVEN_DAYS_MS;
         }
       }
-      if (latestReset7d && latestReset7d.atMs > active7dStart && latestReset7d.atMs <= nowMs) {
-        active7dStart = latestReset7d.atMs;
-      }
+      active7dStart = clampWinStartByReset(active7dStart, latestReset7d, nowMs);
 
       const cur7d = sumPoolBetween(pool, active7dStart, nowMs);
       let rem7dPct;
@@ -1302,6 +1482,16 @@ export class PulseStore {
         const deltaSinceAnchor = sumPoolBetween(pool, active7dAnchor.tsMs + 1, nowMs).cost;
         const deltaPct = cap7dUsd > 0 ? (deltaSinceAnchor / cap7dUsd) * 100 : 0;
         rem7dPct = Math.max(0, Number((active7dAnchor.remainingPct - deltaPct).toFixed(1)));
+        const usedFracLive7d = (100 - rem7dPct) / 100;
+        if (
+          autoMode &&
+          active7dAnchor.origin === "live_cli" &&
+          usedFracLive7d >= 0.02 &&
+          cur7d.cost > cap7dUsd * usedFracLive7d * 1.35
+        ) {
+          cap7dUsd = roundNiceUsd(cur7d.cost / usedFracLive7d);
+          cap7dSource = "live_cli";
+        }
         rem7dUsd = Number(((rem7dPct / 100) * cap7dUsd).toFixed(2));
       } else {
         rem7dUsd = Math.max(0, Number((cap7dUsd - cur7d.cost).toFixed(2)));
@@ -1324,15 +1514,17 @@ export class PulseStore {
       const active7dResetEv =
         latestReset7d && Math.abs(latestReset7d.atMs - active7dStart) <= 10 * 60000 ? latestReset7d : null;
 
-      const buildWin = (cur, capUsd, remUsd, remPct, resetAt, source, anchorCount, lastReset, activeOrigin, bonusEv, suspectedBonus) => {
+      const buildWin = (cur, capUsd, remUsd, remPct, resetAt, capSource, anchorCount, lastReset, activeOrigin, bonusEv, suspectedBonus) => {
         const effectiveSource =
-          activeOrigin === "live_cli"
-            ? "live_cli"
-            : activeOrigin === "bonus_reset"
-              ? "bonus_reset"
-              : activeOrigin === "calibrated"
-                ? "calibrated"
-                : source;
+          capSource === "tier_scaled"
+            ? "tier_scaled"
+            : activeOrigin === "live_cli"
+              ? "live_cli"
+              : activeOrigin === "bonus_reset"
+                ? "bonus_reset"
+                : activeOrigin === "calibrated"
+                  ? "calibrated"
+                  : capSource;
         const exceededUsd = remUsd > 0 ? 0 : Math.max(0, Number((cur.cost - capUsd).toFixed(2)));
         const usedPct = Number((100 - remPct).toFixed(1));
         return {
@@ -1347,6 +1539,8 @@ export class PulseStore {
           resetAt,
           resetInMs: resetAt ? Math.max(0, resetAt - nowMs) : null,
           source: effectiveSource,
+          capSource,
+          tierShiftRatio: tierShiftRatio ? Number(tierShiftRatio.toFixed(2)) : applyPeerTierScale ? Number(peerShift.toFixed(2)) : null,
           anchorCount,
           lastResetAt: lastReset || null,
           bonusResetAt: bonusEv?.atMs || null,
@@ -1383,17 +1577,26 @@ export class PulseStore {
         win7d.resetInMs < win5h.resetInMs
       );
 
+      const upgradeAtMs = hasLiveTierShift
+        ? (live7d?.resetAtMs ? live7d.resetAtMs - SEVEN_DAYS_MS : live5h?.resetAtMs ? live5h.resetAtMs - FIVE_HOURS_MS : latestReset7d?.atMs || 0)
+        : 0;
+
       return {
         win5h,
         win7d,
         extraResets: detectedResets,
         totalAnchors: poolHints.length,
         lastResetAt,
+        tierShiftRatio,
+        upgradeAtMs,
       };
     };
 
     const gemini = inferForPool("gemini");
-    const claude = inferForPool("claude");
+    const claude = inferForPool("claude", {
+      peerTierShiftRatio: gemini.tierShiftRatio,
+      peerUpgradeAtMs: gemini.upgradeAtMs,
+    });
 
     const activeHintsMap = new Map();
     for (const h of hints) {

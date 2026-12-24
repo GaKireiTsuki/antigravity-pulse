@@ -223,6 +223,7 @@ function fmtResetCountdown(w) {
 
 function quotaSourceTag(src) {
   if (src === "live_cli") return "官方实时";
+  if (src === "tier_scaled") return "升档暂估";
   if (src === "bonus_reset") return "额外重置";
   if (src === "calibrated") return "已校准";
   if (src === "anchor") return "锚点反推";
@@ -1293,8 +1294,12 @@ function renderOverviewTab(snap) {
         const capTipExtra = isCapped
           ? `<br/><strong style="color:var(--amber)">受周限约束：周限仅剩 ${fmtCost(w.weeklyCapRemainingUsd, s)} (${w.weeklyCapRemainingPct}%)</strong><br/>5h 桶本身剩余: ${fmtCost(w.rawRemainingUsd, s)} (${w.rawRemainingPct}%)<br/>当前 5h 实际可用: <strong>${fmtCost(effUsd, s)}</strong>${w.weeklyResetsEarlier ? `<br/><span style="color:var(--cyan)">提示：周限将早于本 5h 窗口刷新</span>` : ""}`
           : "";
+        const tierScaleTip =
+          w.capSource === "tier_scaled"
+            ? `<br/><span style="color:var(--cyan)">检测到档位变化（约 ${w.tierShiftRatio || ""}x），本池尚无新档位消费，暂按同倍率推算，产生新调用后将自动按官方实时比例精准实测</span>`
+            : "";
         const tip = esc(
-          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}<br/>${w.bonusResetAt ? "重置后已用" : "已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(effUsd, s)} (${effPct}%)`}${capTipExtra}<br/>${fmtResetCountdown(w)}`
+          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}${tierScaleTip}<br/>${w.bonusResetAt ? "重置后已用" : "已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(effUsd, s)} (${effPct}%)`}${capTipExtra}<br/>${fmtResetCountdown(w)}`
         );
         return `
           <div data-tip="${tip}">
@@ -1401,7 +1406,7 @@ function renderOverviewTab(snap) {
             <div class="pool-panel-title">
               <span class="model-dot" style="background:${poolData.color};width:9px;height:9px"></span>
               <span>${esc(poolData.name)}</span>
-              <span class="badge ${focusSource === "live_cli" ? "ok" : "neutral"}">${quotaSourceTag(focusSource)}</span>
+              <span class="badge ${focusSource === "live_cli" ? "ok" : focusSource === "tier_scaled" ? "info" : "neutral"}" ${focusSource === "tier_scaled" ? `data-tip="${esc(`剩余比例为官方实时同步，满池额度按同账号档位扩容倍率（约 ${w7.tierShiftRatio || ""}x）暂估，本池产生新调用后自动精准实测`)}"` : ""}>${quotaSourceTag(focusSource)}</span>
               ${extraBadge}
             </div>
             <span class="badge ${tone} num">${heroBadgeText}</span>
