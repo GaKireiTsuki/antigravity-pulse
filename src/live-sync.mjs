@@ -605,10 +605,12 @@ export class LiveSyncManager {
     let dirty = false;
 
     if (existing) {
-      // Only update when we have meaningfully more usage in the same window or cap shifted >= 2%
+      // Update when more usage accrued OR when server reconciled a temporary reservation dip on the same window
       const fracGrew = roundedFrac >= existing.usedFrac + 0.015;
       const capChanged = Math.abs(roundedCap - existing.capUsd) / Math.max(1, existing.capUsd) >= 0.02;
-      if (roundedFrac >= existing.usedFrac && (fracGrew || capChanged)) {
+      const isNewer = (observedAtMs || Date.now()) >= existing.observedAtMs;
+      const reconciledDip = isNewer && existing.usedFrac - roundedFrac > 0 && existing.usedFrac - roundedFrac <= 0.025 && capChanged;
+      if ((roundedFrac >= existing.usedFrac && (fracGrew || capChanged)) || reconciledDip) {
         existing.observedAtMs = observedAtMs || Date.now();
         existing.usedFrac = roundedFrac;
         existing.costUsd = roundedCost;
