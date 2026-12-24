@@ -505,3 +505,62 @@ test("PulseStore integrates live CLI quota & dynamic live pricing for newly rele
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("caps effective 5h remaining quota & per-model 5h tokens by weekly remaining when weekly < 5h", () => {
+  const { tmp, agyDir, dataDir } = makeTempEnv();
+  try {
+    const cid = "66666666-6666-6666-6666-666666666666";
+    const now = Date.now();
+    const obs = now - 30_000;
+    // Weekly spend $594 (99% used => cap $600, remaining $6), 5h just refreshed (98% left => nominal ~$147)
+    writeTranscript(agyDir, cid, [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 198_000_000, // $594 at $3/M
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(obs - 24 * 3600000).toISOString(),
+      },
+    ]);
+
+    const store = new PulseStore({
+      antigravityDir: agyDir,
+      dataDir,
+      enableLiveSync: false,
+      initialLiveState: {
+        lastUsageSyncAt: obs,
+        liveUsage: {
+          fetchedAtMs: obs,
+          groups: {
+            gemini: {
+              pool: "gemini",
+              members: ["Gemini Neon"],
+              win7d: { remainingFraction: 0.01, remainingPct: 1, resetAtMs: obs + 2 * 86400000 },
+              win5h: { remainingFraction: 0.98, remainingPct: 98, resetAtMs: obs + 4 * 3600000 },
+            },
+          },
+        },
+      },
+    });
+
+    const snap = store.getOverviewSnapshot({ range: "all" });
+    const g5 = snap.quotaPools.gemini.win5h;
+    const g7 = snap.quotaPools.gemini.win7d;
+    assert.equal(g7.budgetUsd, 600);
+    assert.equal(g7.remainingUsd, 6);
+    assert.equal(g5.cappedByWeekly, true);
+    assert.equal(g5.effectiveRemainingUsd, 6);
+    assert.ok(g5.rawRemainingUsd > 100);
+    assert.ok(g5.effectiveRemainingPct < 10);
+    // Per-model 5h remaining tokens must match weekly remaining tokens (not impossible raw 5h tokens!)
+    const neon = snap.quotaPools.gemini.modelEstimates.find((m) => m.key === "gemini-4-neon");
+    assert.ok(neon);
+    assert.equal(neon.fiveHourRemainingTokens, neon.weeklyRemainingTokens);
+    assert.ok(neon.rawFiveHourRemainingTokens > neon.fiveHourRemainingTokens * 10);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1022,24 +1022,39 @@ function renderMonitorContent(snap, compactMode) {
 
   const renderWindowRow = (title, w, isClaude = false) => {
     const isOver = w.exceededUsd > 0;
+    const isCapped = Boolean(w.cappedByWeekly);
+    const effUsd = isCapped ? w.effectiveRemainingUsd : w.remainingUsd;
+    const effPct = isCapped ? w.effectiveRemainingPct : w.remainingPct;
     const fillCls = isOver
       ? "danger"
-      : w.remainingPct <= 15
+      : effPct <= 15
         ? "danger"
-        : w.remainingPct <= 35
+        : effPct <= 35
           ? "warn"
           : isClaude
             ? "claude"
             : "roi";
-    const fillPct = isOver ? 100 : Math.max(w.remainingPct > 0 ? 2 : 0, w.remainingPct);
+    const fillPct = isOver ? 100 : Math.max(effPct > 0 ? 2 : 0, effPct);
+    const ghostBar = isCapped
+      ? `<div class="bar-fill-ghost ${isClaude ? "claude" : ""}" style="width:${Math.max(2, w.rawRemainingPct)}%"></div>`
+      : "";
     const metricText = isOver
       ? `已用 ${fmtCost(w.costUsd, s)} / 参考 ${fmtCost(w.budgetUsd, s)}`
-      : `剩 ${fmtCost(w.remainingUsd, s)} / ${fmtCost(w.budgetUsd, s)}`;
+      : isCapped
+        ? `实剩 ${fmtCost(effUsd, s)}（受周限 · 桶 ${w.rawRemainingPct}%）`
+        : `剩 ${fmtCost(effUsd, s)} / ${fmtCost(w.budgetUsd, s)}`;
     const rightText = isOver
       ? `超参考 +${fmtCost(w.exceededUsd, s)} · ${fmtResetCountdown(w)}`
-      : `${fmtResetCountdown(w)} · 剩 ${w.remainingPct}%`;
+      : isCapped
+        ? `${fmtResetCountdown(w)} · 实剩 ${effPct}%`
+        : `${fmtResetCountdown(w)} · 剩 ${effPct}%`;
+    const tip = isCapped
+      ? esc(
+          `<strong>${title}（受周限剩余封顶）</strong><br/>5h 窗口本身剩余: ${fmtCost(w.rawRemainingUsd, s)} (${w.rawRemainingPct}%)<br/>周限当前仅剩: <strong>${fmtCost(w.weeklyCapRemainingUsd, s)}</strong> (${w.weeklyCapRemainingPct}%)<br/>当前 5h 实际可用上限: <strong>${fmtCost(effUsd, s)}</strong>`
+        )
+      : "";
     return `
-      <div>
+      <div ${tip ? `data-tip="${tip}"` : ""}>
         <div class="window-row-head">
           <div>
             <span class="window-name">${esc(title)}</span>
@@ -1048,6 +1063,7 @@ function renderMonitorContent(snap, compactMode) {
           <div class="window-right num">${esc(rightText)}</div>
         </div>
         <div class="bar-track">
+          ${ghostBar}
           <div class="bar-fill ${fillCls}" style="width:${fillPct}%"></div>
         </div>
       </div>
@@ -1227,14 +1243,23 @@ function renderOverviewTab(snap) {
       const w7 = poolData.win7d;
       const cyc = poolData.cycle;
 
+      const isCapped5hScope = scope === "5h" && Boolean(w5.cappedByWeekly);
       const focusRemUsd =
-        scope === "5h" ? w5.remainingUsd : scope === "cycle" ? cyc.remainingUsd : w7.remainingUsd;
+        scope === "5h"
+          ? (w5.effectiveRemainingUsd ?? w5.remainingUsd)
+          : scope === "cycle"
+            ? cyc.remainingUsd
+            : w7.remainingUsd;
       const focusCapUsd =
         scope === "5h" ? w5.budgetUsd : scope === "cycle" ? cyc.quotaUsd : w7.budgetUsd;
       const focusUsedUsd =
         scope === "5h" ? w5.costUsd : scope === "cycle" ? cyc.usedUsd : w7.costUsd;
       const focusRemPct =
-        scope === "5h" ? w5.remainingPct : scope === "cycle" ? cyc.remainingPct : w7.remainingPct;
+        scope === "5h"
+          ? (w5.effectiveRemainingPct ?? w5.remainingPct)
+          : scope === "cycle"
+            ? cyc.remainingPct
+            : w7.remainingPct;
       const focusExcUsd =
         scope === "5h" ? w5.exceededUsd : scope === "cycle" ? cyc.exceededUsd : w7.exceededUsd;
       const focusSource =
@@ -1244,21 +1269,32 @@ function renderOverviewTab(snap) {
 
       const renderBar = (label, w) => {
         const isOver = w.exceededUsd > 0;
+        const isCapped = Boolean(w.cappedByWeekly);
+        const effUsd = isCapped ? w.effectiveRemainingUsd : w.remainingUsd;
+        const effPct = isCapped ? w.effectiveRemainingPct : w.remainingPct;
         const barCls = isOver
           ? "danger"
-          : w.remainingPct <= 15
+          : effPct <= 15
             ? "danger"
-            : w.remainingPct <= 35
+            : effPct <= 35
               ? "warn"
               : isClaude
                 ? "claude"
                 : "";
-        const fillPct = isOver ? 100 : Math.max(w.remainingPct > 0 ? 2 : 0, w.remainingPct);
+        const fillPct = isOver ? 100 : Math.max(effPct > 0 ? 2 : 0, effPct);
+        const ghostBar = isCapped
+          ? `<div class="bar-fill-ghost ${isClaude ? "claude" : ""}" style="width:${Math.max(2, w.rawRemainingPct)}%"></div>`
+          : "";
         const valStr = isOver
           ? `<span style="color:var(--red)">超参考 +${esc(fmtCost(w.exceededUsd, s, 0))}</span>`
-          : `剩 ${esc(fmtCost(w.remainingUsd, s, 0))} <span style="color:var(--fg-muted)">(${w.remainingPct}%)</span>`;
+          : isCapped
+            ? `<span style="color:${effPct <= 15 ? "var(--red)" : "var(--amber)"}">实剩 ${esc(fmtCost(effUsd, s, effUsd < 10 ? 2 : 0))}</span> <span style="color:var(--fg-muted)">(受周限 · 桶 ${w.rawRemainingPct}%)</span>`
+            : `剩 ${esc(fmtCost(effUsd, s, effUsd < 10 ? 2 : 0))} <span style="color:var(--fg-muted)">(${effPct}%)</span>`;
+        const capTipExtra = isCapped
+          ? `<br/><strong style="color:var(--amber)">受周限约束：周限仅剩 ${fmtCost(w.weeklyCapRemainingUsd, s)} (${w.weeklyCapRemainingPct}%)</strong><br/>5h 桶本身剩余: ${fmtCost(w.rawRemainingUsd, s)} (${w.rawRemainingPct}%)<br/>当前 5h 实际可用: <strong>${fmtCost(effUsd, s)}</strong>${w.weeklyResetsEarlier ? `<br/><span style="color:var(--cyan)">提示：周限将早于本 5h 窗口刷新</span>` : ""}`
+          : "";
         const tip = esc(
-          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}<br/>${w.bonusResetAt ? "重置后已用" : "已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(w.remainingUsd, s)} (${w.remainingPct}%)`}<br/>${fmtResetCountdown(w)}`
+          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}<br/>${w.bonusResetAt ? "重置后已用" : "已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(effUsd, s)} (${effPct}%)`}${capTipExtra}<br/>${fmtResetCountdown(w)}`
         );
         return `
           <div data-tip="${tip}">
@@ -1267,6 +1303,7 @@ function renderOverviewTab(snap) {
               <span class="quota-pool-val num">${valStr}</span>
             </div>
             <div class="bar-track" style="margin:4px 0 3px">
+              ${ghostBar}
               <div class="bar-fill ${barCls}" style="width:${fillPct}%"></div>
             </div>
             <div class="quota-pool-sub num">
@@ -1294,10 +1331,18 @@ function renderOverviewTab(snap) {
           const fullTok = fullTokList[idx];
           const capPct = fullTok > 0 ? Math.max(4, Math.min(100, (fullTok / maxFullTok) * 100)) : 0;
           const remBarPct = remTok > 0 ? Math.max(2.5, Math.min(capPct, (remTok / maxFullTok) * 100)) : 0;
-          const noCacheTok = scope === "cycle" ? me.noCacheCycleTokens : me.noCacheWeeklyTokens;
+          const noCacheTok =
+            scope === "5h"
+              ? (me.noCacheFiveHourTokens ?? me.noCacheWeeklyTokens)
+              : scope === "cycle"
+                ? me.noCacheCycleTokens
+                : me.noCacheWeeklyTokens;
           const basisText = me.basis === "observed" ? "按该模型实测均价" : "按全局缓存比例估算";
+          const capModelNote = isCapped5hScope
+            ? `<br/><span style="color:var(--amber)">已按周限剩余封顶（5h 桶理论可跑 ${fmtTokens(me.rawFiveHourRemainingTokens ?? remTok, 2, s)}）</span>`
+            : "";
           const tip = esc(
-            `<strong>${me.label}（${poolData.name}）</strong><br/>${scopeLabel}约可用: <strong>${fmtTokens(remTok, 2, s)}</strong> / 满池 ${fmtTokens(fullTok, 2, s)} (${focusRemPct}%)<br/>综合均价: ${fmtUsd(me.blendedPerMillionUsd, 2)} / 百万 (${basisText})<br/>无缓存保底参考: ${fmtTokens(noCacheTok, 2, s)}<br/>本周期该模型已用: ${fmtTokens(me.cycleUsedTokens, 2, s)} (${fmtCost(me.cycleUsedUsd, s)})`
+            `<strong>${me.label}（${poolData.name}）</strong><br/>${scopeLabel}实际约可用: <strong>${fmtTokens(remTok, 2, s)}</strong> / 满池 ${fmtTokens(fullTok, 2, s)} (${focusRemPct}%)${capModelNote}<br/>综合均价: ${fmtUsd(me.blendedPerMillionUsd, 2)} / 百万 (${basisText})<br/>无缓存保底参考: ${fmtTokens(noCacheTok, 2, s)}<br/>本周期该模型已用: ${fmtTokens(me.cycleUsedTokens, 2, s)} (${fmtCost(me.cycleUsedUsd, s)})`
           );
           return `
             <div class="pool-model-row" data-tip="${tip}">
@@ -1340,6 +1385,16 @@ function renderOverviewTab(snap) {
           ? `（含重置赠送 +${esc(fmtCost(cyc.bonusQuotaUsd, s, 0))}）`
           : "";
 
+      const heroBadgeText =
+        focusExcUsd > 0
+          ? "超参考"
+          : isCapped5hScope
+            ? `受周限封顶 · 实剩 ${focusRemPct}%`
+            : `${scopeLabel} ${focusRemPct}%`;
+      const heroSubText = isCapped5hScope
+        ? `5h 桶余 ${esc(fmtCost(w5.rawRemainingUsd, s))} (${w5.rawRemainingPct}%) · 周限仅剩 ${esc(fmtCost(w7.remainingUsd, s))}`
+        : `已用 ${esc(fmtCost(focusUsedUsd, s))} / ${esc(fmtCost(focusCapUsd, s, 0))}${cycleBonusSub}`;
+
       return `
         <div class="pool-panel">
           <div class="pool-panel-head">
@@ -1349,7 +1404,7 @@ function renderOverviewTab(snap) {
               <span class="badge ${focusSource === "live_cli" ? "ok" : "neutral"}">${quotaSourceTag(focusSource)}</span>
               ${extraBadge}
             </div>
-            <span class="badge ${tone} num">${focusExcUsd > 0 ? "超参考" : `${scopeLabel} ${focusRemPct}%`}</span>
+            <span class="badge ${tone} num">${heroBadgeText}</span>
           </div>
 
           <div class="pool-hero-row">
@@ -1357,7 +1412,7 @@ function renderOverviewTab(snap) {
               <span class="pool-hero-val ${tone} num">${focusExcUsd > 0 ? `已超 ${esc(fmtCost(focusExcUsd, s))}` : esc(fmtCost(focusRemUsd, s))}</span>
               ${focusExcUsd <= 0 && fmtCostSub(focusRemUsd, s) ? `<span class="kpi-sub-val num">${esc(fmtCostSub(focusRemUsd, s))}</span>` : ""}
             </div>
-            <span class="num" style="font-size:11.5px;color:var(--fg-muted)">已用 ${esc(fmtCost(focusUsedUsd, s))} / ${esc(fmtCost(focusCapUsd, s, 0))}${cycleBonusSub}</span>
+            <span class="num" style="font-size:11.5px;color:var(--fg-muted)">${heroSubText}</span>
           </div>
 
           <div class="pool-bars">

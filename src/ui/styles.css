@@ -1325,13 +1325,27 @@ html.theme-ready .app-shell {
   color: var(--fg-muted);
 }
 .bar-track {
+  position: relative;
   width: 100%;
   height: 7px;
   border-radius: var(--r-pill);
   background: var(--bg-elevated);
   overflow: hidden;
 }
+.bar-fill-ghost {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  opacity: 0.22;
+}
+.bar-fill-ghost.claude {
+  background: var(--purple);
+}
 .bar-fill {
+  position: relative;
+  z-index: 1;
   height: 100%;
   border-radius: var(--r-pill);
   background: linear-gradient(90deg, #3b82f6, #60a5fa);

@@ -1355,9 +1355,37 @@ export class PulseStore {
         };
       };
 
+      const win5h = buildWin(cur5h, cap5hUsd, rem5hUsd, rem5hPct, active5hResetAt, cap5hSource, hints5h.length, lastResetAt, active5hAnchor?.origin, active5hResetEv, suspectedLive5hReset);
+      const win7d = buildWin(cur7d, cap7dUsd, rem7dUsd, rem7dPct, active7dResetAt, cap7dSource, hints7d.length, null, active7dAnchor?.origin, active7dResetEv, false);
+
+      // Weekly limit strictly bounds effective 5h usable quota: you cannot spend more in 5h than what remains in the weekly pool
+      const raw5hRemUsd = win5h.remainingUsd;
+      const raw5hRemPct = win5h.remainingPct;
+      const cappedByWeekly = win7d.remainingUsd < raw5hRemUsd - 0.01;
+      const effective5hRemUsd = cappedByWeekly ? win7d.remainingUsd : raw5hRemUsd;
+      const effective5hRemPct = cappedByWeekly
+        ? win5h.budgetUsd > 0
+          ? Number(Math.min(raw5hRemPct, (effective5hRemUsd / win5h.budgetUsd) * 100).toFixed(1))
+          : 0
+        : raw5hRemPct;
+
+      win5h.rawRemainingUsd = raw5hRemUsd;
+      win5h.rawRemainingPct = raw5hRemPct;
+      win5h.effectiveRemainingUsd = effective5hRemUsd;
+      win5h.effectiveRemainingPct = effective5hRemPct;
+      win5h.cappedByWeekly = cappedByWeekly;
+      win5h.weeklyCapRemainingUsd = win7d.remainingUsd;
+      win5h.weeklyCapRemainingPct = win7d.remainingPct;
+      win5h.weeklyResetsEarlier = Boolean(
+        cappedByWeekly &&
+        win7d.resetInMs !== null &&
+        win5h.resetInMs !== null &&
+        win7d.resetInMs < win5h.resetInMs
+      );
+
       return {
-        win5h: buildWin(cur5h, cap5hUsd, rem5hUsd, rem5hPct, active5hResetAt, cap5hSource, hints5h.length, lastResetAt, active5hAnchor?.origin, active5hResetEv, suspectedLive5hReset),
-        win7d: buildWin(cur7d, cap7dUsd, rem7dUsd, rem7dPct, active7dResetAt, cap7dSource, hints7d.length, null, active7dAnchor?.origin, active7dResetEv, false),
+        win5h,
+        win7d,
         extraResets: detectedResets,
         totalAnchors: poolHints.length,
         lastResetAt,
@@ -1881,6 +1909,7 @@ export class PulseStore {
           : mixIn * r.effectiveInput + mixCache * r.cacheRate + mixOut * r.outputRate;
         const noCachePerMillionUsd = noCacheIn * r.baseInputRate + mixOut * r.outputRate;
 
+        const eff5hRemUsd = win5h.effectiveRemainingUsd ?? win5h.remainingUsd;
         return {
           key: r.key,
           label: r.label,
@@ -1891,11 +1920,15 @@ export class PulseStore {
           weeklyRemainingTokens:
             blendedPerMillionUsd > 0 ? Math.round((win7d.remainingUsd / blendedPerMillionUsd) * 1e6) : 0,
           fiveHourRemainingTokens:
+            blendedPerMillionUsd > 0 ? Math.round((eff5hRemUsd / blendedPerMillionUsd) * 1e6) : 0,
+          rawFiveHourRemainingTokens:
             blendedPerMillionUsd > 0 ? Math.round((win5h.remainingUsd / blendedPerMillionUsd) * 1e6) : 0,
           cycleRemainingTokens:
             blendedPerMillionUsd > 0 ? Math.round((poolCycleRemUsd / blendedPerMillionUsd) * 1e6) : 0,
           noCacheWeeklyTokens:
             noCachePerMillionUsd > 0 ? Math.round((win7d.remainingUsd / noCachePerMillionUsd) * 1e6) : 0,
+          noCacheFiveHourTokens:
+            noCachePerMillionUsd > 0 ? Math.round((eff5hRemUsd / noCachePerMillionUsd) * 1e6) : 0,
           noCacheCycleTokens:
             noCachePerMillionUsd > 0 ? Math.round((poolCycleRemUsd / noCachePerMillionUsd) * 1e6) : 0,
           cycleUsedTokens: cyc?.tokens || 0,
