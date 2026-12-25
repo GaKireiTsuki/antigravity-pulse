@@ -221,9 +221,9 @@ function fmtResetCountdown(w) {
   return `${Math.max(1, m)}分钟后重置`;
 }
 
-function quotaSourceTag(src) {
+function quotaSourceTag(src, shiftRatio = null) {
   if (src === "live_cli") return "官方实时";
-  if (src === "tier_scaled") return "升档暂估";
+  if (src === "tier_scaled") return shiftRatio && shiftRatio < 1 ? "调档暂估" : "升档暂估";
   if (src === "bonus_reset") return "额外重置";
   if (src === "calibrated") return "已校准";
   if (src === "anchor") return "锚点反推";
@@ -1298,9 +1298,17 @@ function renderOverviewTab(snap) {
           w.capSource === "tier_scaled"
             ? `<br/><span style="color:var(--cyan)">检测到档位变化（约 ${w.tierShiftRatio || ""}x），本池尚无新档位消费，暂按同倍率推算，产生新调用后将自动按官方实时比例精准实测</span>`
             : "";
+        const extTip =
+          w.externalUsedUsd > 0
+            ? `<br/><span style="color:var(--cyan)">账号合计已耗约 ${fmtCost(w.accountUsedUsd, s)}（本机日志 ${fmtCost(w.costUsd, s)} + 其他设备/云端约 ${fmtCost(w.externalUsedUsd, s)}）</span>`
+            : "";
         const tip = esc(
-          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}${tierScaleTip}<br/>${w.bonusResetAt ? "重置后已用" : "已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(effUsd, s)} (${effPct}%)`}${capTipExtra}<br/>${fmtResetCountdown(w)}`
+          `<strong>${poolData.name} · ${label}</strong><br/>来源: ${quotaSourceTag(w.source, w.tierShiftRatio)}${w.bonusResetAt ? `<br/><strong style="color:var(--cyan)">起于官方额外重置: ${fmtTimeShort(w.bonusResetAt)}</strong>` : ""}${tierScaleTip}<br/>${w.bonusResetAt ? "重置后本机已用" : "本机已用"}: ${fmtCost(w.costUsd, s)} (${fmtTokens(w.tokens, 1, s)})${extTip}<br/>推算满池: ${fmtCost(w.budgetUsd, s)}<br/>${isOver ? `超参考: +${fmtCost(w.exceededUsd, s)}` : `剩余: ${fmtCost(effUsd, s)} (${effPct}%)`}${capTipExtra}<br/>${fmtResetCountdown(w)}`
         );
+        const subUsedStr =
+          w.externalUsedUsd > 0
+            ? `本机 ${fmtTokens(w.tokens, 1, s)} · 实耗 ${esc(fmtCost(w.accountUsedUsd, s, 0))} / ${esc(fmtCost(w.budgetUsd, s, 0))}`
+            : `${w.bonusResetAt ? "重置后已用" : "已用"} ${fmtTokens(w.tokens, 1, s)} / ${esc(fmtCost(w.budgetUsd, s, 0))}`;
         return `
           <div data-tip="${tip}">
             <div class="quota-pool-top">
@@ -1312,7 +1320,7 @@ function renderOverviewTab(snap) {
               <div class="bar-fill ${barCls}" style="width:${fillPct}%"></div>
             </div>
             <div class="quota-pool-sub num">
-              <span>${w.bonusResetAt ? "重置后已用" : "已用"} ${fmtTokens(w.tokens, 1, s)} / ${esc(fmtCost(w.budgetUsd, s, 0))}</span>
+              <span>${subUsedStr}</span>
               <span>${esc(fmtResetCountdown(w))}</span>
             </div>
           </div>
@@ -1390,6 +1398,8 @@ function renderOverviewTab(snap) {
           ? `（含重置赠送 +${esc(fmtCost(cyc.bonusQuotaUsd, s, 0))}）`
           : "";
 
+      const focusWin = scope === "5h" ? w5 : scope === "weekly" ? w7 : null;
+      const focusShiftRatio = focusWin?.tierShiftRatio ?? w7.tierShiftRatio ?? null;
       const heroBadgeText =
         focusExcUsd > 0
           ? "超参考"
@@ -1398,7 +1408,9 @@ function renderOverviewTab(snap) {
             : `${scopeLabel} ${focusRemPct}%`;
       const heroSubText = isCapped5hScope
         ? `5h 桶余 ${esc(fmtCost(w5.rawRemainingUsd, s))} (${w5.rawRemainingPct}%) · 周限仅剩 ${esc(fmtCost(w7.remainingUsd, s))}`
-        : `已用 ${esc(fmtCost(focusUsedUsd, s))} / ${esc(fmtCost(focusCapUsd, s, 0))}${cycleBonusSub}`;
+        : focusWin?.externalUsedUsd > 0
+          ? `实耗 ${esc(fmtCost(focusWin.accountUsedUsd, s))} (本机 ${esc(fmtCost(focusUsedUsd, s))}) / ${esc(fmtCost(focusCapUsd, s, 0))}`
+          : `已用 ${esc(fmtCost(focusUsedUsd, s))} / ${esc(fmtCost(focusCapUsd, s, 0))}${cycleBonusSub}`;
 
       return `
         <div class="pool-panel">
@@ -1406,7 +1418,7 @@ function renderOverviewTab(snap) {
             <div class="pool-panel-title">
               <span class="model-dot" style="background:${poolData.color};width:9px;height:9px"></span>
               <span>${esc(poolData.name)}</span>
-              <span class="badge ${focusSource === "live_cli" ? "ok" : focusSource === "tier_scaled" ? "info" : "neutral"}" ${focusSource === "tier_scaled" ? `data-tip="${esc(`剩余比例为官方实时同步，满池额度按同账号档位扩容倍率（约 ${w7.tierShiftRatio || ""}x）暂估，本池产生新调用后自动精准实测`)}"` : ""}>${quotaSourceTag(focusSource)}</span>
+              <span class="badge ${focusSource === "live_cli" ? "ok" : focusSource === "tier_scaled" ? "info" : "neutral"}" ${focusSource === "tier_scaled" ? `data-tip="${esc(`剩余比例为官方实时同步，满池额度按同账号档位倍率（约 ${focusShiftRatio || ""}x）暂估，本池产生新调用后自动精准实测`)}"` : ""}>${quotaSourceTag(focusSource, focusShiftRatio)}</span>
               ${extraBadge}
             </div>
             <span class="badge ${tone} num">${heroBadgeText}</span>

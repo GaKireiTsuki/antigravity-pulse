@@ -1048,31 +1048,80 @@ export class PulseStore {
       const latestReset5h = [...detectedResets].reverse().find((r) => r.scope === "5h" || r.scope === "both") || null;
       const latestReset7d = [...detectedResets].reverse().find((r) => r.scope === "7d" || r.scope === "both") || null;
 
-      // Live CLI floating-point capacity inference (exact second-level reset_time + float remaining_fraction,
-      // never vetoed by stale pre-upgrade medians so tier upgrades like 5x -> 20x reflect immediately!)
+      // Persisted live CLI capacity regime (computed first so we can guard against off-device downward drops)
+      const cleanLiveHistory = (kind) => {
+        const minStrongFrac = kind === "5h" ? 0.12 : 0.05;
+        const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
+        const raw = liveCapHistory.filter(
+          (e) => e && e.pool === pool && e.kind === kind && Number.isFinite(e.capUsd) && e.capUsd > 0
+        );
+        return raw.filter((e) => {
+          if (e.usedFrac >= 0.5 && e.windowOpenedLocally !== false) return true;
+          const contradicted = raw.some(
+            (o) =>
+              o !== e &&
+              Math.abs((o.observedAtMs || 0) - (e.observedAtMs || 0)) <= TWO_WEEKS_MS &&
+              o.usedFrac >= minStrongFrac &&
+              o.capUsd >= e.capUsd * 1.45 &&
+              (o.costUsd || 0) > (e.costUsd || 0) * 1.5
+          );
+          return !contradicted;
+        });
+      };
+      const cleanHist5h = cleanLiveHistory("5h");
+      const cleanHist7d = cleanLiveHistory("7d");
+      const persistedLive5hStats = recentRegimeStats(
+        cleanHist5h.map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
+      );
+      const persistedLive7dStats = recentRegimeStats(
+        cleanHist7d.map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
+      );
+      const persistedLive5h = persistedLive5hStats.cap;
+      const persistedLive7d = persistedLive7dStats.cap;
+
+      // Live CLI floating-point capacity inference (exact second-level reset_time + float remaining_fraction).
+      // Asymmetric lower-bound rule:
+      //   - External/off-device/cloud spend E >= 0 can ONLY push local_cost/usedFrac DOWN, never UP.
+      //   - Therefore UPWARD jumps (e.g. 5x -> 20x) reflect immediately, while sharp DOWNWARD drops (<0.7x)
+      //     require a cleanly locally-opened window (first local step <= 3m after winStart) AND >=50% local usage
+      //     on a genuinely newer window (preventing multi-device / cloud usage from collapsing the tier cap!).
       let liveInferred5h = null;
       let live5hUsedPct = 0;
+      let live5hHighConfDowngrade = false;
       if (live5h && Number.isFinite(live5h.remainingFraction) && live5h.resetAtMs && liveFetchedAt > 0) {
         const usedFrac = 1 - live5h.remainingFraction;
         live5hUsedPct = usedFrac * 100;
         const minCost5h = pool === "claude" ? 0.5 : 2.0;
         if (usedFrac >= 0.04) {
-          const winStart = clampWinStartByReset(live5h.resetAtMs - FIVE_HOURS_MS, latestReset5h, liveFetchedAt);
+          const rawWinStart = live5h.resetAtMs - FIVE_HOURS_MS;
+          const winStart = clampWinStartByReset(rawWinStart, latestReset5h, liveFetchedAt);
           const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
+          const windowOpenedLocally =
+            winStart === rawWinStart && agg.firstTs !== null && agg.firstTs - rawWinStart <= 3 * 60000;
           if (agg.cost >= minCost5h) {
             const candidate = agg.cost / usedFrac;
             if (Number.isFinite(candidate) && candidate >= 1 && candidate <= 100000) {
-              liveInferred5h = candidate;
-              if (this.enableLiveSync) {
-                this.liveSync.recordLiveCapObservation({
-                  pool,
-                  kind: "5h",
-                  resetAtMs: live5h.resetAtMs,
-                  observedAtMs: liveFetchedAt,
-                  usedFrac,
-                  costUsd: agg.cost,
-                  capUsd: candidate,
-                });
+              const refCap5h = persistedLive5h || med5h || null;
+              const isSharpDrop = Boolean(refCap5h && candidate < refCap5h * 0.7);
+              const sameWinAsHigher = cleanHist5h.some(
+                (e) => Math.round(e.resetAtMs / 60000) === Math.round(live5h.resetAtMs / 60000) && e.capUsd > candidate * 1.3
+              );
+              const allowCandidate = !isSharpDrop || (windowOpenedLocally && usedFrac >= 0.5 && !sameWinAsHigher);
+              if (allowCandidate) {
+                liveInferred5h = candidate;
+                if (isSharpDrop) live5hHighConfDowngrade = true;
+                if (this.enableLiveSync) {
+                  this.liveSync.recordLiveCapObservation({
+                    pool,
+                    kind: "5h",
+                    resetAtMs: live5h.resetAtMs,
+                    observedAtMs: liveFetchedAt,
+                    usedFrac,
+                    costUsd: agg.cost,
+                    capUsd: candidate,
+                    windowOpenedLocally,
+                  });
+                }
               }
             }
           }
@@ -1081,46 +1130,49 @@ export class PulseStore {
 
       let liveInferred7d = null;
       let live7dUsedPct = 0;
+      let live7dHighConfDowngrade = false;
       if (live7d && Number.isFinite(live7d.remainingFraction) && live7d.resetAtMs && liveFetchedAt > 0) {
         const usedFrac = 1 - live7d.remainingFraction;
         live7dUsedPct = usedFrac * 100;
         const minCost7d = pool === "claude" ? 1.0 : 5.0;
         if (usedFrac >= 0.025) {
-          const winStart = clampWinStartByReset(live7d.resetAtMs - SEVEN_DAYS_MS, latestReset7d, liveFetchedAt);
+          const rawWinStart = live7d.resetAtMs - SEVEN_DAYS_MS;
+          const winStart = clampWinStartByReset(rawWinStart, latestReset7d, liveFetchedAt);
           const agg = sumPoolBetween(pool, winStart, liveFetchedAt);
+          const windowOpenedLocally =
+            winStart === rawWinStart && agg.firstTs !== null && agg.firstTs - rawWinStart <= 10 * 60000;
           if (agg.cost >= minCost7d) {
             const candidate = agg.cost / usedFrac;
             if (Number.isFinite(candidate) && candidate >= 2 && candidate <= 500000) {
-              liveInferred7d = candidate;
-              if (this.enableLiveSync) {
-                this.liveSync.recordLiveCapObservation({
-                  pool,
-                  kind: "7d",
-                  resetAtMs: live7d.resetAtMs,
-                  observedAtMs: liveFetchedAt,
-                  usedFrac,
-                  costUsd: agg.cost,
-                  capUsd: candidate,
-                });
+              const refCap7d =
+                persistedLive7d ||
+                (persistedLive5h ? persistedLive5h * (pool === "claude" ? 2.2 : 4.0) : null) ||
+                (med5h ? med5h * (pool === "claude" ? 2.2 : 4.0) : null);
+              const isSharpDrop = Boolean(refCap7d && candidate < refCap7d * 0.7);
+              const sameWinAsHigher = cleanHist7d.some(
+                (e) => Math.round(e.resetAtMs / 60000) === Math.round(live7d.resetAtMs / 60000) && e.capUsd > candidate * 1.3
+              );
+              const allowCandidate = !isSharpDrop || (windowOpenedLocally && usedFrac >= 0.5 && !sameWinAsHigher);
+              if (allowCandidate) {
+                liveInferred7d = candidate;
+                if (isSharpDrop) live7dHighConfDowngrade = true;
+                if (this.enableLiveSync) {
+                  this.liveSync.recordLiveCapObservation({
+                    pool,
+                    kind: "7d",
+                    resetAtMs: live7d.resetAtMs,
+                    observedAtMs: liveFetchedAt,
+                    usedFrac,
+                    costUsd: agg.cost,
+                    capUsd: candidate,
+                    windowOpenedLocally,
+                  });
+                }
               }
             }
           }
         }
       }
-
-      // Persisted live CLI capacity regime (survives cleanly when a 5h or 7d window resets back to 100%)
-      const persistedLive5hStats = recentRegimeStats(
-        liveCapHistory
-          .filter((e) => e.pool === pool && e.kind === "5h")
-          .map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
-      );
-      const persistedLive7dStats = recentRegimeStats(
-        liveCapHistory
-          .filter((e) => e.pool === pool && e.kind === "7d")
-          .map((e) => ({ tsMs: e.observedAtMs, cap: e.capUsd }))
-      );
-      const persistedLive5h = persistedLive5hStats.cap;
-      const persistedLive7d = persistedLive7dStats.cap;
 
       // Snap manual 7d anchor's approximate (hour-truncated) start to exact detected reset timestamp if within ±90m
       let effectiveManual7dStart =
@@ -1222,9 +1274,9 @@ export class PulseStore {
       const scale5h = effLive5h && histRef5h ? effLive5h / histRef5h : null;
       const scale7d = effLive7d && histRef7d ? effLive7d / histRef7d : null;
       const tierShiftRatio =
-        scale7d && (scale7d >= 1.55 || scale7d <= 0.65)
+        scale7d && (scale7d >= 1.55 || (scale7d <= 0.65 && live7dHighConfDowngrade))
           ? scale7d
-          : scale5h && (scale5h >= 1.55 || scale5h <= 0.65)
+          : scale5h && (scale5h >= 1.55 || (scale5h <= 0.65 && live5hHighConfDowngrade))
             ? scale5h
             : null;
       const hasLiveTierShift = tierShiftRatio !== null;
@@ -1527,9 +1579,18 @@ export class PulseStore {
                   : capSource;
         const exceededUsd = remUsd > 0 ? 0 : Math.max(0, Number((cur.cost - capUsd).toFixed(2)));
         const usedPct = Number((100 - remPct).toFixed(1));
+        const accountUsedUsd =
+          activeOrigin === "live_cli" && capUsd > 0
+            ? Math.max(cur.cost, Number((capUsd - remUsd).toFixed(2)))
+            : Number(cur.cost.toFixed(2));
+        const rawExtUsd = activeOrigin === "live_cli" ? accountUsedUsd - cur.cost : 0;
+        const externalUsedUsd =
+          rawExtUsd >= Math.max(5, capUsd * 0.015) ? Number(rawExtUsd.toFixed(2)) : 0;
         return {
           tokens: cur.tokens,
           costUsd: Number(cur.cost.toFixed(2)),
+          accountUsedUsd: Number(accountUsedUsd.toFixed(2)),
+          externalUsedUsd,
           requests: cur.requests,
           budgetUsd: capUsd,
           pct: usedPct,

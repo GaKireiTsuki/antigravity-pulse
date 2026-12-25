@@ -751,3 +751,120 @@ test("tier upgrade (5x -> 20x) immediately reflects live CLI 4x capacity, ignore
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("multi-device / off-device spend never collapses 20x capacity, cleans poisoned history, and reports externalUsedUsd", () => {
+  const { tmp, agyDir, dataDir } = makeTempEnv();
+  try {
+    const cid = "88888888-8888-8888-8888-888888888888";
+    const now = Date.now();
+    const obs = now - 15_000;
+    const weeklyResetAt = obs + 6 * 86400000;
+    const fiveHourStart = obs - 62 * 60000; // opened 62m ago on another device!
+    const fiveHourResetAt = fiveHourStart + 5 * 3600000;
+    const bonusResetAt = obs - 4 * 3600000;
+
+    // Local Mac only spent $7.50 starting 19 minutes AFTER the 5h window opened on another device
+    writeTranscript(agyDir, cid, [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 2_500_000, // $7.50
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        created_at: new Date(fiveHourStart + 19 * 60000).toISOString(),
+      },
+    ]);
+
+    const store = new PulseStore({
+      antigravityDir: agyDir,
+      dataDir,
+      enableLiveSync: false,
+      initialLiveState: {
+        lastUsageSyncAt: obs,
+        liveDetectedResets: [
+          {
+            id: "auto-livejump-gemini-mid",
+            pool: "gemini",
+            scope: "both",
+            atMs: bonusResetAt,
+            shiftedWindow: false,
+            source: "auto",
+            manual: false,
+            kind: "live_usage_jump",
+            reason: "官方实时配额在重置前由 83.6% 回升至 100%",
+          },
+        ],
+        // Include BOTH real high-confidence 20x observations AND a poisoned low-spend $106 outlier
+        liveCapHistory: [
+          {
+            pool: "gemini",
+            kind: "7d",
+            resetAtMs: weeklyResetAt,
+            observedAtMs: obs - 5 * 3600000,
+            usedFrac: 0.1744,
+            costUsd: 347.13,
+            capUsd: 1990.9,
+            windowOpenedLocally: true,
+          },
+          {
+            pool: "gemini",
+            kind: "5h",
+            resetAtMs: fiveHourStart - 2 * 3600000,
+            observedAtMs: obs - 5 * 3600000,
+            usedFrac: 0.6544,
+            costUsd: 356.48,
+            capUsd: 544.75,
+            windowOpenedLocally: true,
+          },
+          {
+            pool: "gemini",
+            kind: "5h",
+            resetAtMs: fiveHourResetAt,
+            observedAtMs: obs - 60_000,
+            usedFrac: 0.0693,
+            costUsd: 7.35,
+            capUsd: 106.02,
+          },
+        ],
+        liveUsage: {
+          fetchedAtMs: obs,
+          groups: {
+            gemini: {
+              pool: "gemini",
+              members: ["Gemini Neon"],
+              // 4.2% weekly used (~$84 account spend), 7.3% 5h used (~$40 account spend), vs $7.50 local!
+              win7d: { remainingFraction: 0.958, remainingPct: 95.8, resetAtMs: weeklyResetAt },
+              win5h: { remainingFraction: 0.927, remainingPct: 92.7, resetAtMs: fiveHourResetAt },
+            },
+            claude: {
+              pool: "claude",
+              members: ["Claude Opus 5.5"],
+              win7d: { remainingFraction: 1, remainingPct: 100, resetAtMs: obs + 3 * 86400000 },
+              win5h: { remainingFraction: 1, remainingPct: 100, resetAtMs: null },
+            },
+          },
+        },
+      },
+    });
+
+    const snap = store.getOverviewSnapshot({ range: "all" });
+    const g7 = snap.quotaPools.gemini.win7d;
+    const g5 = snap.quotaPools.gemini.win5h;
+    const c7 = snap.quotaPools.claude.win7d;
+
+    // Must retain verified 20x capacities (~$1,990 / ~$545), NEVER collapse to $180 / $105!
+    assert.equal(g7.budgetUsd, 1990);
+    assert.equal(g5.budgetUsd, 540);
+    assert.ok(g7.remainingUsd > 1900);
+    // Must surface external / off-device usage cleanly
+    assert.equal(g7.costUsd, 7.5);
+    assert.ok(g7.externalUsedUsd > 70, `expected externalUsedUsd > 70, got ${g7.externalUsedUsd}`);
+    assert.ok(Math.abs(g7.accountUsedUsd + g7.remainingUsd - g7.budgetUsd) < 0.05);
+    // Claude must NOT be shrunk down to $7!
+    assert.ok(c7.budgetUsd >= 30, `expected claude 7d >= 30, got ${c7.budgetUsd}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

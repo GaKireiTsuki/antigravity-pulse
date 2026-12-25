@@ -473,6 +473,31 @@ export class LiveSyncManager {
     this._loadCache();
   }
 
+  _prunePoisonedCapHistory() {
+    if (!Array.isArray(this.state.liveCapHistory) || this.state.liveCapHistory.length < 2) return false;
+    const before = this.state.liveCapHistory.length;
+    const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
+    this.state.liveCapHistory = this.state.liveCapHistory.filter((entry) => {
+      if (!entry || !Number.isFinite(entry.capUsd) || entry.capUsd <= 0) return false;
+      // High-confidence (>=50% used) locally-opened entries are always kept
+      if (entry.usedFrac >= 0.5 && entry.windowOpenedLocally !== false) return true;
+      // Drop low-confidence (<50% used) downward outliers contradicted by a stronger sample within ±14 days
+      const minStrongFrac = entry.kind === "5h" ? 0.12 : 0.05;
+      const contradicted = this.state.liveCapHistory.some(
+        (other) =>
+          other !== entry &&
+          other.pool === entry.pool &&
+          other.kind === entry.kind &&
+          Math.abs((other.observedAtMs || 0) - (entry.observedAtMs || 0)) <= TWO_WEEKS_MS &&
+          other.usedFrac >= minStrongFrac &&
+          other.capUsd >= entry.capUsd * 1.45 &&
+          (other.costUsd || 0) > (entry.costUsd || 0) * 1.5
+      );
+      return !contradicted;
+    });
+    return this.state.liveCapHistory.length !== before;
+  }
+
   _loadCache() {
     try {
       if (!fs.existsSync(this.cachePath)) return;
@@ -488,6 +513,9 @@ export class LiveSyncManager {
           liveCapHistory: Array.isArray(parsed.liveCapHistory) ? parsed.liveCapHistory : [],
           sources: parsed.sources || {},
         };
+        if (this._prunePoisonedCapHistory()) {
+          this._persistCache();
+        }
       }
     } catch {}
   }
@@ -583,7 +611,16 @@ export class LiveSyncManager {
     return this._inFlightUsage;
   }
 
-  recordLiveCapObservation({ pool, kind, resetAtMs, observedAtMs, usedFrac, costUsd, capUsd }) {
+  recordLiveCapObservation({
+    pool,
+    kind,
+    resetAtMs,
+    observedAtMs,
+    usedFrac,
+    costUsd,
+    capUsd,
+    windowOpenedLocally = true,
+  }) {
     if (!pool || !kind || !Number.isFinite(resetAtMs) || !Number.isFinite(capUsd) || capUsd <= 0) {
       return false;
     }
@@ -595,26 +632,51 @@ export class LiveSyncManager {
     if (!Array.isArray(this.state.liveCapHistory)) {
       this.state.liveCapHistory = [];
     }
+    const nowObs = observedAtMs || Date.now();
     const winKey = Math.round(resetAtMs / 60000);
-    const existing = this.state.liveCapHistory.find(
-      (e) => e.pool === pool && e.kind === kind && Math.round(e.resetAtMs / 60000) === winKey
-    );
     const roundedCap = Number(capUsd.toFixed(2));
     const roundedFrac = Number(usedFrac.toFixed(4));
     const roundedCost = Number(costUsd.toFixed(2));
+
+    // Guard against off-device/cloud-contaminated downward outliers:
+    // external spend E >= 0 can ONLY push local_cost/usedFrac DOWN, never UP.
+    // Only accept a >=30% drop below a recent verified higher cap when this window was opened locally
+    // AND >=50% was actually burned locally on a brand-new window.
+    const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
+    const minStrongFrac = kind === "5h" ? 0.12 : 0.05;
+    const recentStrong = this.state.liveCapHistory
+      .filter(
+        (e) =>
+          e.pool === pool &&
+          e.kind === kind &&
+          nowObs - (e.observedAtMs || 0) <= TWO_WEEKS_MS &&
+          e.usedFrac >= minStrongFrac
+      )
+      .sort((a, b) => b.capUsd - a.capUsd)[0];
+    if (recentStrong && roundedCap < recentStrong.capUsd * 0.7) {
+      const sameWindow = Math.round(recentStrong.resetAtMs / 60000) === winKey;
+      if (sameWindow || !windowOpenedLocally || roundedFrac < 0.5) {
+        return false;
+      }
+    }
+
+    const existing = this.state.liveCapHistory.find(
+      (e) => e.pool === pool && e.kind === kind && Math.round(e.resetAtMs / 60000) === winKey
+    );
     let dirty = false;
 
     if (existing) {
       // Update when more usage accrued OR when server reconciled a temporary reservation dip on the same window
       const fracGrew = roundedFrac >= existing.usedFrac + 0.015;
       const capChanged = Math.abs(roundedCap - existing.capUsd) / Math.max(1, existing.capUsd) >= 0.02;
-      const isNewer = (observedAtMs || Date.now()) >= existing.observedAtMs;
+      const isNewer = nowObs >= existing.observedAtMs;
       const reconciledDip = isNewer && existing.usedFrac - roundedFrac > 0 && existing.usedFrac - roundedFrac <= 0.025 && capChanged;
       if ((roundedFrac >= existing.usedFrac && (fracGrew || capChanged)) || reconciledDip) {
-        existing.observedAtMs = observedAtMs || Date.now();
+        existing.observedAtMs = nowObs;
         existing.usedFrac = roundedFrac;
         existing.costUsd = roundedCost;
         existing.capUsd = roundedCap;
+        existing.windowOpenedLocally = Boolean(windowOpenedLocally);
         dirty = true;
       }
     } else {
@@ -622,10 +684,11 @@ export class LiveSyncManager {
         pool,
         kind,
         resetAtMs,
-        observedAtMs: observedAtMs || Date.now(),
+        observedAtMs: nowObs,
         usedFrac: roundedFrac,
         costUsd: roundedCost,
         capUsd: roundedCap,
+        windowOpenedLocally: Boolean(windowOpenedLocally),
       });
       this.state.liveCapHistory.sort((a, b) => a.observedAtMs - b.observedAtMs);
       if (this.state.liveCapHistory.length > 40) {
@@ -634,6 +697,9 @@ export class LiveSyncManager {
       dirty = true;
     }
 
+    if (this._prunePoisonedCapHistory()) {
+      dirty = true;
+    }
     if (dirty) {
       this._persistCache();
     }
